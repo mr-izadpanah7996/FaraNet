@@ -17,7 +17,7 @@ from aiogram.types import BotCommand, ErrorEvent
 
 import config
 from config import BOT_TOKEN, ADMIN_IDS, DB_PATH
-from database.db import init_db, close_db
+from database.db import init_db
 from bot.middlewares.auth import AuthMiddleware
 from bot.middlewares.force_join import ForceJoinMiddleware
 from bot.handlers import main_router
@@ -58,14 +58,9 @@ async def on_startup(bot: Bot) -> None:
 
 
 async def on_shutdown(bot: Bot) -> None:
-    """بستن ایمن نشست تلگرام و دیتابیس هنگام توقف ربات (فقط یک‌بار اجرا می‌شود)"""
+    """بستن ایمن نشست تلگرام هنگام توقف ربات"""
     logger = logging.getLogger("bot.shutdown")
     logger.info("در حال توقف ایمن ربات و بستن منابع...")
-    try:
-        await close_db()
-    except Exception as e:
-        logger.debug(f"خطا هنگام بستن دیتابیس: {e}")
-
     try:
         if not bot.session.closed:
             await bot.session.close()
