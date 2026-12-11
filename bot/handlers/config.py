@@ -5,13 +5,13 @@ from aiogram.exceptions import TelegramBadRequest
 from aiogram.fsm.context import FSMContext
 from aiogram.types import Message, CallbackQuery
 
-from database.repositories import get_active_configs_paginated
+from config import CONFIGS_PER_PAGE
+from database.repositories import get_active_configs
 from bot.keyboards.user_kb import get_pagination_keyboard
 
 logger = logging.getLogger(__name__)
 router = Router(name="config_router")
 
-CONFIGS_PER_PAGE = 4
 MAX_TELEGRAM_MESSAGE_LEN = 3950
 
 
@@ -52,7 +52,7 @@ def _build_configs_message_text(configs: list[dict], total_count: int, page: int
     added_count = 0
 
     for idx, cfg in enumerate(configs, start=start_idx):
-        raw_uri = (cfg.get("config_uri") or "").strip()
+        raw_uri = (cfg.get("uri") or "").strip()
         if not raw_uri:
             continue
 
@@ -85,9 +85,9 @@ async def show_configs_first_page(message: Message, state: FSMContext) -> None:
 
     await state.clear()
 
-    configs, total_count = await get_active_configs_paginated(
-        page=0,
-        per_page=CONFIGS_PER_PAGE,
+    configs, total_count = await get_active_configs(
+        offset=0,
+        limit=CONFIGS_PER_PAGE,
     )
 
     if not configs or total_count == 0:
@@ -119,9 +119,9 @@ async def paginate_configs(callback: CallbackQuery) -> None:
         return
 
     page = int(raw_page)
-    configs, total_count = await get_active_configs_paginated(
-        page=page,
-        per_page=CONFIGS_PER_PAGE,
+    configs, total_count = await get_active_configs(
+        offset=page * CONFIGS_PER_PAGE,
+        limit=CONFIGS_PER_PAGE,
     )
 
     if total_count == 0:
@@ -130,9 +130,9 @@ async def paginate_configs(callback: CallbackQuery) -> None:
 
     if not configs and page > 0:
         page = max(0, (total_count - 1) // CONFIGS_PER_PAGE)
-        configs, total_count = await get_active_configs_paginated(
-            page=page,
-            per_page=CONFIGS_PER_PAGE,
+        configs, total_count = await get_active_configs(
+            offset=page * CONFIGS_PER_PAGE,
+            limit=CONFIGS_PER_PAGE,
         )
 
     if not configs:

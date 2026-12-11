@@ -630,3 +630,5 @@ async def get_all_user_ids() -> list[int]:
         return [r["user_id"] for r in await cur.fetchall()]
     finally:
         await conn.close()
+
+        

@@ -9,14 +9,15 @@ from aiogram.types import Message, CallbackQuery
 
 from config import ADMIN_IDS
 from database.repositories import (
-    get_bot_statistics,
-    get_all_source_channels,
+    get_admin_stats,
+    get_source_channels,
     add_source_channel,
-    delete_source_channel,
+    remove_source_channel,
     get_sponsor_channels,
     add_sponsor_channel,
-    delete_sponsor_channel,
-    add_emergency_configs_bulk,
+    remove_sponsor_channel,
+    add_emergency_configs,
+    claim_pending_rewards_for_users,
     get_all_user_ids,
 )
 from bot.states import AdminStates
@@ -149,48 +150,47 @@ async def back_to_admin_panel(callback: CallbackQuery, state: FSMContext) -> Non
 
 @router.callback_query(F.data == "admin:stats")
 async def show_admin_stats(callback: CallbackQuery) -> None:
-    stats = await get_bot_statistics()
+    stats = await get_admin_stats()
+    sources_list = await get_source_channels()
+    sponsors_list = await get_sponsor_channels()
 
-    total_users = stats.get("total_users", 0)
-    today_users = stats.get("today_users", stats.get("new_users_today", 0))
-    total_refs = stats.get("total_referrals", 0)
+    users_total = stats.get("users_total", 0)
+    proxies_active = stats.get("proxies_active", 0)
+    proxies_total = stats.get("proxies_total", 0)
+    configs_active = stats.get("configs_active", 0)
+    configs_total = stats.get("configs_total", 0)
+    discounts_total = stats.get("discounts_total", 0)
 
-    active_proxies = stats.get("active_proxies", stats.get("proxies_count", 0))
-    active_configs = stats.get("active_configs", stats.get("configs_count", 0))
-    active_discounts = stats.get("active_discounts", stats.get("discounts_count", 0))
-    clean_ips = stats.get("active_clean_ips", stats.get("clean_ips_count", 0))
-
-    emergency_available = stats.get("emergency_available", stats.get("unused_emergency_configs", 0))
-    emergency_claimed = stats.get("emergency_claimed", stats.get("used_emergency_configs", 0))
-
-    source_channels = stats.get("source_channels_count", stats.get("sources_count", 0))
-    sponsor_channels = stats.get("sponsor_channels_count", stats.get("sponsors_count", 0))
-    top_inviters: list[dict] = stats.get("top_inviters", [])
+    emergency_avail = stats.get("emergency_avail", 0)
+    emergency_used = stats.get("emergency_used", 0)
+    pending_rewards_total = stats.get("pending_rewards_total", 0)
+    top_referrers: list[dict] = stats.get("top_referrers", [])
 
     lines = [
         "📊 <b>آمار لحظه‌ای ربات و مخازن داده</b>\n",
         "👥 <b>آمار کاربران و زیرمجموعه‌گیری:</b>",
-        f"• کل کاربران ثبت‌شده: <b>{total_users}</b> نفر",
-        f"• کاربران جدید امروز: <b>{today_users}</b> نفر",
-        f"• کل دعوت‌های موفق: <b>{total_refs}</b> دعوت\n",
+        f"• کل کاربران ثبت‌شده: <b>{users_total}</b> نفر",
+        f"• سهمیه‌های محفوظ در انتظار شارژ: <b>{pending_rewards_total}</b> عدد\n",
         "📦 <b>وضعیت مخازن محتوا:</b>",
-        f"• پروکسی‌های فعال: <b>{active_proxies}</b> عدد",
-        f"• کانفیگ‌های فعال V2Ray: <b>{active_configs}</b> عدد",
-        f"• آی‌پی‌های تمیز کلودفلر: <b>{clean_ips}</b> عدد",
-        f"• کدهای تخفیف فعال: <b>{active_discounts}</b> عدد",
-        f"• کانفیگ اضطراری (موجود / مصرف‌شده): <b>{emergency_available}</b> / <b>{emergency_claimed}</b>\n",
+        f"• پروکسی‌ها (فعال / کل): <b>{proxies_active}</b> / <b>{proxies_total}</b> عدد",
+        f"• کانفیگ‌های V2Ray (فعال / کل): <b>{configs_active}</b> / <b>{configs_total}</b> عدد",
+        f"• کدهای تخفیف فعال: <b>{discounts_total}</b> عدد",
+        f"• کانفیگ اضطراری (موجود / مصرف‌شده): <b>{emergency_avail}</b> / <b>{emergency_used}</b>\n",
         "⚙️ <b>تنظیمات کانال‌ها:</b>",
-        f"• کانال‌های منبع اسکرپر: <b>{source_channels}</b> کانال",
-        f"• کانال‌های قفل اسپانسر: <b>{sponsor_channels}</b> کانال",
+        f"• کانال‌های منبع اسکرپر: <b>{len(sources_list)}</b> کانال",
+        f"• کانال‌های قفل اسپانسر: <b>{len(sponsors_list)}</b> کانال",
     ]
 
-    if top_inviters:
+    if top_referrers:
         lines.append("\n🏆 <b>برترین دعوت‌کنندگان (Top Inviters):</b>")
-        for idx, inv in enumerate(top_inviters[:5], start=1):
+        for idx, inv in enumerate(top_referrers[:10], start=1):
             name = html.escape(inv.get("full_name") or "کاربر")
             uid = inv.get("user_id")
-            rcount = inv.get("referral_count", 0)
-            lines.append(f"{idx}. {name} (<code>{uid}</code>) — <b>{rcount}</b> دعوت")
+            verified_invites = inv.get("verified_invites", 0)
+            total_starts = inv.get("total_link_starts", 0)
+            lines.append(
+                f"{idx}. {name} (<code>{uid}</code>) — تاییدشده: <b>{verified_invites}</b> | کل ورود: <b>{total_starts}</b>"
+            )
 
     text = "\n".join(lines)
     if callback.message:
@@ -211,7 +211,7 @@ async def list_source_channels(callback: CallbackQuery, state: FSMContext) -> No
     raw_page = callback.data.split(":")[2] if callback.data else "0"
     page = int(raw_page) if raw_page.isdigit() else 0
 
-    channels = await get_all_source_channels()
+    channels = await get_source_channels()
     text = (
         "📡 <b>مدیریت کانال‌های منبع اسکرپر</b>\n\n"
         f"📊 تعداد کل کانال‌های منبع ثبت‌شده: <b>{len(channels)}</b> کانال\n"
@@ -288,7 +288,7 @@ async def save_new_source_channel(message: Message, state: FSMContext) -> None:
     src_type = data.get("source_type", "proxy")
 
     added = await add_source_channel(
-        channel_identifier=identifier,
+        identifier=identifier,
         channel_type=src_type,
     )
     await state.clear()
@@ -306,7 +306,7 @@ async def save_new_source_channel(message: Message, state: FSMContext) -> None:
             reply_markup=get_main_menu_keyboard(is_admin=True),
         )
 
-    channels = await get_all_source_channels()
+    channels = await get_source_channels()
     await message.answer(
         "📡 لیست کانال‌های منبع فعلی:",
         reply_markup=get_source_channels_keyboard(channels=channels, page=0),
@@ -337,10 +337,10 @@ async def confirm_delete_source_channel(callback: CallbackQuery) -> None:
 async def execute_delete_source_channel(callback: CallbackQuery) -> None:
     raw_id = callback.data.split(":")[2] if callback.data else ""
     if raw_id.isdigit():
-        await delete_source_channel(int(raw_id))
+        await remove_source_channel(int(raw_id))
 
     await callback.answer("✅ کانال منبع حذف شد.", show_alert=False)
-    channels = await get_all_source_channels()
+    channels = await get_source_channels()
     if callback.message:
         await callback.message.edit_text(
             "📡 <b>مدیریت کانال‌های منبع اسکرپر</b>\n\n"
@@ -436,8 +436,8 @@ async def process_sponsor_chat_id(message: Message, state: FSMContext, bot: Bot)
         invite_link = f"https://t.me/{chat.username}"
         await add_sponsor_channel(
             chat_id=chat_id_str,
-            title=chat_title,
             invite_link=invite_link,
+            title=chat_title,
         )
         clear_all_sponsor_cache()
         await state.clear()
@@ -483,8 +483,8 @@ async def process_sponsor_private_invite_link(message: Message, state: FSMContex
 
     await add_sponsor_channel(
         chat_id=chat_id_str,
-        title=chat_title,
         invite_link=link,
+        title=chat_title,
     )
     clear_all_sponsor_cache()
     await state.clear()
@@ -524,7 +524,7 @@ async def confirm_delete_sponsor_channel(callback: CallbackQuery) -> None:
 async def execute_delete_sponsor_channel(callback: CallbackQuery) -> None:
     raw_id = callback.data.split(":")[2] if callback.data else ""
     if raw_id.isdigit():
-        await delete_sponsor_channel(int(raw_id))
+        await remove_sponsor_channel(int(raw_id))
         clear_all_sponsor_cache()
 
     await callback.answer("✅ کانال اسپانسر حذف شد.", show_alert=False)
@@ -556,7 +556,7 @@ async def start_add_emergency_configs(callback: CallbackQuery, state: FSMContext
 
 
 @router.message(AdminStates.waiting_for_emergency_configs)
-async def save_emergency_configs(message: Message, state: FSMContext) -> None:
+async def save_emergency_configs(message: Message, state: FSMContext, bot: Bot) -> None:
     if await _abort_if_menu_button(message, state):
         return
 
@@ -577,14 +577,29 @@ async def save_emergency_configs(message: Message, state: FSMContext) -> None:
         )
         return
 
-    inserted_count = await add_emergency_configs_bulk(valid_uris)
+    inserted_count = await add_emergency_configs(valid_uris)
     duplicate_count = len(valid_uris) - inserted_count
     await state.clear()
+
+    # تحویل خودکار سهمیه‌های محفوظ کاربران در انتظار
+    delivered_list = await claim_pending_rewards_for_users()
+    for target_uid, cfg_uri in delivered_list:
+        try:
+            await bot.send_message(
+                chat_id=target_uid,
+                text=(
+                    "⚡ <b>سهمیه محفوظ کانفیگ اضطراری شما آزاد شد!</b>\n\n"
+                    f"<code>{html.escape(cfg_uri.strip())}</code>"
+                ),
+            )
+        except Exception:
+            pass
 
     await message.answer(
         "⚡ <b>نتیجه شارژ مخزن کانفیگ‌های اضطراری:</b>\n\n"
         f"✅ تعداد کانفیگ جدید اضافه‌شده: <b>{inserted_count}</b> عدد\n"
-        f"♻️ تعداد کانفیگ تکراری نادیده‌گرفته‌شده: <b>{duplicate_count}</b> عدد",
+        f"♻️ تعداد کانفیگ تکراری نادیده‌گرفته‌شده: <b>{duplicate_count}</b> عدد\n"
+        f"📤 تحویل خودکار به کاربران دارای سهمیه محفوظ: <b>{len(delivered_list)}</b> نفر",
         reply_markup=get_main_menu_keyboard(is_admin=True),
     )
 

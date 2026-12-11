@@ -5,7 +5,7 @@ from aiogram import BaseMiddleware
 from aiogram.types import TelegramObject, Message, CallbackQuery
 
 from config import ADMIN_IDS
-from database.repositories import register_or_get_user
+from database.repositories import register_user_if_new
 
 logger = logging.getLogger(__name__)
 
@@ -74,11 +74,11 @@ class AuthMiddleware(BaseMiddleware):
             last_sync = _user_sync_cache.get(user.id, 0.0)
             if now - last_sync >= USER_SYNC_TTL:
                 try:
-                    await register_or_get_user(
+                    await register_user_if_new(
                         user_id=user.id,
-                        username=user.username,
                         full_name=user.full_name,
-                        invited_by=None,
+                        username=user.username,
+                        referred_by=None,
                     )
                     _user_sync_cache[user.id] = now
                 except Exception as e:

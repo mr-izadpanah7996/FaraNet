@@ -3,15 +3,15 @@ import html
 import logging
 from aiogram import Router, F, Bot
 from aiogram.fsm.context import FSMContext
-from aiogram.types import Message, CallbackQuery
+from aiogram.types import Message
 
-from config import ADMIN_IDS
-from database.repositories import get_user_referral_stats
+from config import ADMIN_IDS, SUPPORT_USERNAME, REFERRAL_TARGET
+from database.repositories import get_user
 from bot.states import UserSupportStates
 from bot.keyboards.user_kb import (
     get_main_menu_keyboard,
     get_cancel_keyboard,
-    get_vip_support_keyboard,
+    get_vip_keyboard,
 )
 
 logger = logging.getLogger(__name__)
@@ -58,11 +58,11 @@ async def show_user_account_and_vip(
     await state.clear()
 
     user = message.from_user
-    stats = await get_user_referral_stats(user.id)
+    user_row = await get_user(user.id) or {}
 
-    total_refs = int(stats.get("referral_count", 0))
-    claimed_emergency = int(stats.get("emergency_configs_claimed", 0))
-    available_quota = int(stats.get("available_emergency_quota", 0))
+    total_refs = int(user_row.get("total_invites_count", 0))
+    pending_rewards = int(user_row.get("pending_rewards", 0))
+    claimed_emergency = max(0, (total_refs // REFERRAL_TARGET) - pending_rewards)
 
     role_label = "👑 مدیر ربات (Admin)" if is_admin else "👤 کاربر عادی (رایگان)"
     safe_name = html.escape(user.full_name or "کاربر")
@@ -74,7 +74,7 @@ async def show_user_account_and_vip(
         f"• سطح دسترسی: <b>{role_label}</b>\n"
         f"• زیرمجموعه‌های معتبر: <b>{total_refs}</b> نفر\n"
         f"• کانفیگ‌های اضطراری دریافت‌شده: <b>{claimed_emergency}</b> عدد\n"
-        f"• سهمیه اضطراری آماده دریافت: <b>{available_quota}</b> عدد\n\n"
+        f"• سهمیه اضطراری محفوظ: <b>{pending_rewards}</b> عدد\n\n"
         "────────────────────\n"
         "🌟 <b>مزایای اشتراک اختصاصی VIP:</b>\n"
         "• دریافت کانفیگ‌های اختصاصی پرسرعت بدون محدودیت حجم و افت سرعت\n"
@@ -85,7 +85,7 @@ async def show_user_account_and_vip(
 
     await message.answer(
         text,
-        reply_markup=get_vip_support_keyboard(),
+        reply_markup=get_vip_keyboard(SUPPORT_USERNAME),
         disable_web_page_preview=True,
     )
 
@@ -97,16 +97,6 @@ async def start_support_from_menu(message: Message, state: FSMContext) -> None:
         return
 
     await _prompt_support_message(message, state)
-
-
-@router.callback_query(F.data == "contact_support")
-async def start_support_from_inline(callback: CallbackQuery, state: FSMContext) -> None:
-    """ورود به حالت ارسال پیام پشتیبانی از طریق دکمه شیشه‌ای بخش VIP"""
-    if not callback.from_user or not callback.message:
-        return
-
-    await callback.answer()
-    await _prompt_support_message(callback.message, state)
 
 
 @router.message(UserSupportStates.waiting_for_support_message)

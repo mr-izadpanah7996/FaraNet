@@ -5,7 +5,7 @@ from aiogram.filters import CommandStart, CommandObject
 from aiogram.fsm.context import FSMContext
 from aiogram.types import Message, CallbackQuery
 
-from database.repositories import register_or_get_user
+from database.repositories import register_user_if_new, confirm_referral_and_check_reward
 from bot.keyboards.user_kb import (
     get_main_menu_keyboard,
     get_sponsor_join_keyboard,
@@ -45,6 +45,42 @@ def _build_welcome_text(full_name: str) -> str:
     )
 
 
+async def _process_referral_verification(bot: Bot, user_id: int) -> None:
+    """بررسی تایید نهایی زیرمجموعه و اطلاع‌رسانی پاداش به دعوت‌کننده"""
+    try:
+        ref_result = await confirm_referral_and_check_reward(user_id)
+        if not ref_result:
+            return
+
+        referrer_id = ref_result["referrer_id"]
+        new_invites = ref_result["new_invites"]
+        reward_granted = ref_result["reward_granted"]
+        config_text = ref_result["config_text"]
+        out_of_stock = ref_result["out_of_stock"]
+
+        if reward_granted and config_text:
+            notify_text = (
+                "🎉 <b>تبریک! حدنصاب دعوت شما تکمیل شد!</b>\n\n"
+                "⚡ یک عدد <b>کانفیگ اضطراری اختصاصی</b> برای شما صادر شد:\n"
+                f"<code>{html.escape(config_text)}</code>"
+            )
+        elif out_of_stock:
+            notify_text = (
+                "🎉 <b>حدنصاب دعوت شما تکمیل شد!</b>\n\n"
+                "⏳ در حال حاضر مخزن کانفیگ‌های اضطراری در حال شارژ است؛ "
+                "<b>۱ سهمیه محفوظ</b> برای شما ثبت شد و به محض شارژ به صورت خودکار برایتان ارسال می‌شود."
+            )
+        else:
+            notify_text = (
+                "🎉 <b>یک زیرمجموعه جدید با لینک دعوت شما تایید شد!</b>\n"
+                f"👥 پیشرفت فعلی شما در این دوره: <b>{new_invites}</b> دعوت موفق"
+            )
+
+        await bot.send_message(chat_id=referrer_id, text=notify_text)
+    except Exception as e:
+        logger.debug(f"عدم امکان پردازش یا ارسال اعلان زیرمجموعه برای {user_id}: {e}")
+
+
 @router.message(CommandStart())
 async def cmd_start(
     message: Message,
@@ -63,30 +99,12 @@ async def cmd_start(
     user = message.from_user
     inviter_id = _extract_inviter_id(command.args, user.id)
 
-    reg_result = await register_or_get_user(
+    await register_user_if_new(
         user_id=user.id,
-        username=user.username,
         full_name=user.full_name,
-        invited_by=inviter_id,
+        username=user.username,
+        referred_by=inviter_id,
     )
-
-    # اطلاع‌رسانی به دعوت‌کننده در صورت ثبت زیرمجموعه معتبر جدید
-    if reg_result.get("referral_counted") and inviter_id:
-        new_count = reg_result.get("inviter_total_referrals", 0)
-        unlocked_now = reg_result.get("emergency_quota_unlocked", False)
-        try:
-            notify_text = (
-                f"🎉 <b>یک زیرمجموعه جدید با لینک دعوت شما عضو شد!</b>\n"
-                f"👥 تعداد کل دعوت‌های موفق شما: <b>{new_count}</b> نفر"
-            )
-            if unlocked_now:
-                notify_text += (
-                    "\n\n⚡ <b>تبریک!</b> سهمیه دریافت <b>کانفیگ اضطراری اختصاصی</b> برای شما فعال شد.\n"
-                    "از منوی «👥 زیرمجموعه‌گیری و کانفیگ ویژه» می‌توانید آن را دریافت کنید."
-                )
-            await bot.send_message(chat_id=inviter_id, text=notify_text)
-        except Exception as e:
-            logger.debug(f"عدم امکان ارسال اعلان زیرمجموعه به {inviter_id}: {e}")
 
     # بررسی عضویت اجباری اسپانسر (به جز ادمین‌ها)
     if not is_admin:
@@ -103,6 +121,9 @@ async def cmd_start(
             )
             return
 
+    # در صورت عضویت کامل در اسپانسر (یا نبود اسپانسر)، تایید نهایی زیرمجموعه انجام می‌شود
+    await _process_referral_verification(bot, user.id)
+
     await message.answer(
         _build_welcome_text(user.full_name),
         reply_markup=get_main_menu_keyboard(is_admin=is_admin),
@@ -112,12 +133,14 @@ async def cmd_start(
 @router.callback_query(F.data == "check_sponsor_sub")
 async def callback_check_sponsor_sub(
     callback: CallbackQuery,
+    bot: Bot,
     is_admin: bool = False,
 ) -> None:
     """تایید مجدد عضویت اسپانسر پس از عبور از ForceJoinMiddleware"""
     if not callback.from_user:
         return
 
+    await _process_referral_verification(bot, callback.from_user.id)
     await callback.answer("✅ عضویت شما تایید شد! خوش آمدید.", show_alert=False)
 
     if callback.message:

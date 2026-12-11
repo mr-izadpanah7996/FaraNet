@@ -5,7 +5,7 @@ from aiogram.exceptions import TelegramBadRequest
 from aiogram.fsm.context import FSMContext
 from aiogram.types import Message, CallbackQuery
 
-from database.repositories import get_clean_ips_by_operator
+from database.repositories import get_clean_ips
 from bot.keyboards.user_kb import get_cloudflare_operators_keyboard
 
 logger = logging.getLogger(__name__)
@@ -82,7 +82,7 @@ async def show_operator_clean_ips(callback: CallbackQuery) -> None:
         await callback.answer("❌ اپراتور انتخاب‌شده نامعتبر است.", show_alert=True)
         return
 
-    ips = await get_clean_ips_by_operator(operator)
+    ips = await get_clean_ips(operator=operator)
     text = _build_clean_ip_text(operator=operator, ips=ips)
 
     if not text:

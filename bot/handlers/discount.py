@@ -5,7 +5,7 @@ from aiogram.exceptions import TelegramBadRequest
 from aiogram.fsm.context import FSMContext
 from aiogram.types import Message, CallbackQuery
 
-from database.repositories import get_active_discounts_paginated
+from database.repositories import get_latest_discounts
 from bot.keyboards.user_kb import get_pagination_keyboard
 
 logger = logging.getLogger(__name__)
@@ -32,7 +32,7 @@ def _build_discounts_message_text(discounts: list[dict], total_count: int, page:
         "🎁 <b>کدهای تخفیف روزانه و فعال</b>\n\n"
         f"📊 تعداد کل کدهای تخفیف فعال: <b>{total_count}</b> عدد | "
         f"نمایش: <b>{start_idx} تا {end_idx}</b>\n"
-        "💡 <i>برای کپی شدن کد تخفیف، روی کد ضربه بزنید:</i>\n"
+        "💡 <i>برای کپی شدن کد تخفیف، روی متن ضربه بزنید:</i>\n"
         "────────────────────\n"
     )
 
@@ -43,7 +43,8 @@ def _build_discounts_message_text(discounts: list[dict], total_count: int, page:
     for idx, item in enumerate(discounts, start=start_idx):
         raw_code = (item.get("code") or "").strip()
         raw_desc = (
-            item.get("description")
+            item.get("clean_text")
+            or item.get("description")
             or item.get("raw_text")
             or item.get("text")
             or ""
@@ -88,9 +89,9 @@ async def show_discounts_first_page(message: Message, state: FSMContext) -> None
     # پاکسازی هرگونه استیت معلق قبلی هنگام جابه‌جایی در منوی اصلی
     await state.clear()
 
-    discounts, total_count = await get_active_discounts_paginated(
-        page=0,
-        per_page=DISCOUNTS_PER_PAGE,
+    discounts, total_count = await get_latest_discounts(
+        offset=0,
+        limit=DISCOUNTS_PER_PAGE,
     )
 
     if not discounts or total_count == 0:
@@ -126,9 +127,9 @@ async def paginate_discounts(callback: CallbackQuery) -> None:
         return
 
     page = int(raw_page)
-    discounts, total_count = await get_active_discounts_paginated(
-        page=page,
-        per_page=DISCOUNTS_PER_PAGE,
+    discounts, total_count = await get_latest_discounts(
+        offset=page * DISCOUNTS_PER_PAGE,
+        limit=DISCOUNTS_PER_PAGE,
     )
 
     if total_count == 0:
@@ -138,9 +139,9 @@ async def paginate_discounts(callback: CallbackQuery) -> None:
     # اصلاح خودکار صفحه در صورت حذف شدن برخی کدهای منقضی‌شده هنگام ورق زدن کاربر
     if not discounts and page > 0:
         page = max(0, (total_count - 1) // DISCOUNTS_PER_PAGE)
-        discounts, total_count = await get_active_discounts_paginated(
-            page=page,
-            per_page=DISCOUNTS_PER_PAGE,
+        discounts, total_count = await get_latest_discounts(
+            offset=page * DISCOUNTS_PER_PAGE,
+            limit=DISCOUNTS_PER_PAGE,
         )
 
     if not discounts:

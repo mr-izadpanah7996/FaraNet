@@ -4,13 +4,12 @@ from aiogram.exceptions import TelegramBadRequest
 from aiogram.fsm.context import FSMContext
 from aiogram.types import Message, CallbackQuery
 
-from database.repositories import get_active_proxies_paginated
+from config import PROXIES_PER_PAGE
+from database.repositories import get_active_proxies
 from bot.keyboards.user_kb import get_proxies_inline_keyboard
 
 logger = logging.getLogger(__name__)
 router = Router(name="proxy_router")
-
-PROXIES_PER_PAGE = 20
 
 
 def _filter_valid_proxy_items(proxies: list[dict]) -> list[dict]:
@@ -46,9 +45,9 @@ async def show_proxies_first_page(message: Message, state: FSMContext) -> None:
     # پاکسازی هرگونه استیت معلق قبلی هنگام جابه‌جایی در منوی اصلی
     await state.clear()
 
-    raw_proxies, total_count = await get_active_proxies_paginated(
-        page=0,
-        per_page=PROXIES_PER_PAGE,
+    raw_proxies, total_count = await get_active_proxies(
+        offset=0,
+        limit=PROXIES_PER_PAGE,
     )
     proxies = _filter_valid_proxy_items(raw_proxies)
 
@@ -81,9 +80,9 @@ async def paginate_proxies(callback: CallbackQuery) -> None:
         return
 
     page = int(raw_page)
-    raw_proxies, total_count = await get_active_proxies_paginated(
-        page=page,
-        per_page=PROXIES_PER_PAGE,
+    raw_proxies, total_count = await get_active_proxies(
+        offset=page * PROXIES_PER_PAGE,
+        limit=PROXIES_PER_PAGE,
     )
 
     if total_count == 0:
@@ -93,9 +92,9 @@ async def paginate_proxies(callback: CallbackQuery) -> None:
     # اگر در فاصله کلیک کاربر برخی پروکسی‌ها منقضی شده باشند و شماره صفحه از محدوده خارج شود
     if not raw_proxies and page > 0:
         page = max(0, (total_count - 1) // PROXIES_PER_PAGE)
-        raw_proxies, total_count = await get_active_proxies_paginated(
-            page=page,
-            per_page=PROXIES_PER_PAGE,
+        raw_proxies, total_count = await get_active_proxies(
+            offset=page * PROXIES_PER_PAGE,
+            limit=PROXIES_PER_PAGE,
         )
 
     proxies = _filter_valid_proxy_items(raw_proxies)
