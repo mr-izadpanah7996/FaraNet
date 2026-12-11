@@ -15,7 +15,8 @@ from aiogram.enums import ParseMode
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import BotCommand, ErrorEvent
 
-from config import BOT_TOKEN, ADMIN_IDS, LOG_LEVEL, DB_PATH
+import config
+from config import BOT_TOKEN, ADMIN_IDS, DB_PATH
 from database.db import init_db, close_db
 from bot.middlewares.auth import AuthMiddleware
 from bot.middlewares.force_join import ForceJoinMiddleware
@@ -24,7 +25,8 @@ from bot.handlers import main_router
 
 def setup_logging() -> None:
     """پیکربندی سیستم لاگینگ استاندارد برای ربات کاربران"""
-    log_level = getattr(logging, str(LOG_LEVEL).upper(), logging.INFO)
+    raw_level = getattr(config, "LOG_LEVEL", "INFO")
+    log_level = getattr(logging, str(raw_level).upper(), logging.INFO)
     logging.basicConfig(
         level=log_level,
         format="%(asctime)s | %(levelname)-8s | %(name)s | %(message)s",
