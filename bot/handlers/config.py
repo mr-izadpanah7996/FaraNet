@@ -1,5 +1,6 @@
 import html
 import logging
+from typing import Optional
 from aiogram import Router, F
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.fsm.context import FSMContext
@@ -12,7 +13,82 @@ from bot.keyboards.user_kb import get_pagination_keyboard
 logger = logging.getLogger(__name__)
 router = Router(name="config_router")
 
-MAX_TELEGRAM_MESSAGE_LEN = 3950
+MAX_TELEGRAM_MESSAGE_LEN = 3900
+
+# نگاشت کد دوحرفی کشور به نام فارسی برای نمایش خوانا به کاربر
+_COUNTRY_NAMES_FA: dict[str, str] = {
+    "CF": "کلودفلر (CDN)",
+    "DE": "آلمان",
+    "NL": "هلند",
+    "FI": "فنلاند",
+    "FR": "فرانسه",
+    "GB": "انگلیس",
+    "US": "آمریکا",
+    "CA": "کانادا",
+    "TR": "ترکیه",
+    "AE": "امارات",
+    "IR": "ایران",
+    "AT": "اتریش",
+    "CH": "سوئیس",
+    "SE": "سوئد",
+    "NO": "نروژ",
+    "DK": "دانمارک",
+    "PL": "لهستان",
+    "CZ": "چک",
+    "IT": "ایتالیا",
+    "ES": "اسپانیا",
+    "PT": "پرتغال",
+    "BE": "بلژیک",
+    "LU": "لوکزامبورگ",
+    "IE": "ایرلند",
+    "RO": "رومانی",
+    "BG": "بلغارستان",
+    "HU": "مجارستان",
+    "GR": "یونان",
+    "UA": "اوکراین",
+    "RU": "روسیه",
+    "EE": "استونی",
+    "LV": "لتونی",
+    "LT": "لیتوانی",
+    "AM": "ارمنستان",
+    "AZ": "آذربایجان",
+    "GE": "گرجستان",
+    "QA": "قطر",
+    "BH": "بحرین",
+    "OM": "عمان",
+    "KW": "کویت",
+    "SG": "سنگاپور",
+    "JP": "ژاپن",
+    "KR": "کره جنوبی",
+    "HK": "هنگ‌کنگ",
+    "TW": "تایوان",
+    "IN": "هند",
+    "MY": "مالزی",
+    "AU": "استرالیا",
+    "BR": "برزیل",
+}
+
+
+def _country_code_to_flag(cc: str) -> str:
+    """تبدیل کد دوحرفی ISO کشور (مثل DE) به ایموجی پرچم استاندارد"""
+    if len(cc) != 2 or not cc.isalpha():
+        return "🌍"
+    upper = cc.upper()
+    return chr(0x1F1E6 + ord(upper[0]) - ord("A")) + chr(0x1F1E6 + ord(upper[1]) - ord("A"))
+
+
+def _format_server_location(country_code: Optional[str]) -> str:
+    """تولید برچسب موقعیت جغرافیایی (پرچم + نام کشور) برای هر کانفیگ"""
+    if not country_code or not country_code.strip():
+        return "🌍 نامشخص"
+
+    cc = country_code.strip().upper()
+    if cc == "CF":
+        return "☁️ کلودفلر (CDN)"
+
+    flag = _country_code_to_flag(cc)
+    name_fa = _COUNTRY_NAMES_FA.get(cc, cc)
+    return f"{flag} {name_fa}"
 
 
 def _detect_protocol_badge(uri: str) -> str:
@@ -34,7 +110,7 @@ def _detect_protocol_badge(uri: str) -> str:
 
 
 def _build_configs_message_text(configs: list[dict], total_count: int, page: int) -> str:
-    """ساخت متن پیام حاوی ۴ کانفیگ به همراه کپی تک‌لمسی و محافظت در برابر سرریز ۴۰۹۶ کاراکتر"""
+    """ساخت متن پیام حاوی ۴ کانفیگ به همراه موقعیت، IP سرور، پینگ تخمینی ایران و کپی تک‌لمسی"""
     start_idx = page * CONFIGS_PER_PAGE + 1
     end_idx = page * CONFIGS_PER_PAGE + len(configs)
 
@@ -58,16 +134,25 @@ def _build_configs_message_text(configs: list[dict], total_count: int, page: int
 
         ping_ms = cfg.get("ping_ms", 0)
         proto = _detect_protocol_badge(raw_uri)
+        location_label = _format_server_location(cfg.get("country_code"))
+        server_ip = (cfg.get("server_ip") or "").strip()
         escaped_uri = html.escape(raw_uri)
 
+        # استفاده از علامت راست‌به‌چپ (\u200f) برای جلوگیری از به‌هم‌ریختگی ترتیب نمایش در موبایل
+        ip_line = f"\u200f🌐 سرور: <code>{html.escape(server_ip)}</code>\n" if server_ip else ""
+
         item_block = (
-            f"<b>{idx}. [{proto}]</b> | ⚡ پینگ: <b>{ping_ms}ms</b>\n"
+            f"\u200f🔹 <b>{idx}. [{proto}]</b> | {location_label} | ⚡ پینگ: <b>{ping_ms}ms</b>\n"
+            f"{ip_line}"
             f"<code>{escaped_uri}</code>\n\n"
         )
 
-        # جلوگیری از رد شدن پیام توسط تلگرام در صورت بسیار طولانی بودن یک کانفیگ خاص
-        if added_count > 0 and current_len + len(item_block) > MAX_TELEGRAM_MESSAGE_LEN:
-            blocks.append("⚠️ <i>به‌دلیل طولانی بودن لینک کانفیگ‌ها، مابقی در صفحه بعد قابل مشاهده است.</i>")
+        # محافظت در برابر سرریز سقف ۴۰۹۶ کاراکتر تلگرام حتی اگر اولین کانفیگ بسیار طولانی باشد
+        if current_len + len(item_block) > MAX_TELEGRAM_MESSAGE_LEN:
+            if added_count == 0:
+                blocks.append("⚠️ <i>لینک این کانفیگ بیش از حد استاندارد طولانی است؛ لطفاً به صفحه بعد بروید.</i>")
+            else:
+                blocks.append("⚠️ <i>به‌دلیل طولانی بودن لینک کانفیگ‌ها، مابقی در صفحه بعد قابل مشاهده است.</i>")
             break
 
         blocks.append(item_block)

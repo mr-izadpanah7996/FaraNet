@@ -311,21 +311,36 @@ async def get_active_proxies(offset: int = 0, limit: int = 20) -> tuple[list[dic
         await conn.close()
 
 
-async def upsert_config(uri: str, protocol: str, ping_ms: int) -> None:
+async def upsert_config(
+    uri: str,
+    protocol: str,
+    ping_ms: int,
+    server_ip: Optional[str] = None,
+    country_code: Optional[str] = None,
+) -> None:
+    """ذخیره یا به‌روزرسانی کانفیگ به همراه IP سرور و کد کشور"""
     conn = await get_connection()
     now = now_tehran_str()
+    clean_ip = server_ip.strip() if (server_ip and server_ip.strip()) else None
+    clean_cc = country_code.strip().upper() if (country_code and country_code.strip()) else None
+
     try:
         await conn.execute(
             """
-            INSERT INTO configs (uri, protocol, ping_ms, is_active, failed_checks, created_at, last_checked_at)
-            VALUES (?, ?, ?, 1, 0, ?, ?)
+            INSERT INTO configs (
+                uri, protocol, server_ip, country_code,
+                ping_ms, is_active, failed_checks, created_at, last_checked_at
+            )
+            VALUES (?, ?, ?, ?, ?, 1, 0, ?, ?)
             ON CONFLICT(uri) DO UPDATE SET
+                server_ip = COALESCE(excluded.server_ip, configs.server_ip),
+                country_code = COALESCE(excluded.country_code, configs.country_code),
                 ping_ms = excluded.ping_ms,
                 is_active = 1,
                 failed_checks = 0,
                 last_checked_at = excluded.last_checked_at
             """,
-            (uri.strip(), protocol.lower().strip(), ping_ms, now, now)
+            (uri.strip(), protocol.lower().strip(), clean_ip, clean_cc, ping_ms, now, now)
         )
         await conn.commit()
     finally:

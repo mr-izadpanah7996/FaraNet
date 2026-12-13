@@ -13,16 +13,19 @@ from database.repositories import (
     cleanup_expired_data,
 )
 from scraper.parser import get_proxy_host_port, get_config_host_port
-from scraper.health_checker import batch_tcp_ping
+from scraper.health_checker import ConfigCheckResult, batch_tcp_ping, batch_check_configs
 from scraper.cloudflare_fetcher import update_all_clean_ips
 
 logger = logging.getLogger(__name__)
 
 
-async def batch_update_health_status(table: str, results: dict[int, Optional[int]]) -> None:
+async def batch_update_health_status(
+    table: str,
+    results: dict[int, ConfigCheckResult]
+) -> None:
     """
     به‌روزرسانی دسته‌ای و فوق‌سریع وضعیت سلامت تمام آیتم‌ها در یک تراکنش واحد
-    برای جلوگیری از فشار روی دیسک و قفل شدن SQLite هنگام پینگ‌گیری ۲ ساعته.
+    همراه با تکمیل خودکار server_ip و country_code برای کانفیگ‌ها.
     """
     if table not in ALLOWED_TABLES:
         raise ValueError(f"نام جدول نامعتبر است: {table}")
@@ -36,15 +39,24 @@ async def batch_update_health_status(table: str, results: dict[int, Optional[int
         cur = await conn.execute(f"SELECT id, failed_checks FROM {table}")
         existing_fails = {row["id"]: row["failed_checks"] for row in await cur.fetchall()}
 
-        healthy_updates: list[tuple[int, str, int]] = []
+        healthy_proxies: list[tuple[int, str, int]] = []
+        healthy_configs: list[tuple[int, Optional[str], Optional[str], str, int]] = []
         degraded_updates: list[tuple[int, str, int]] = []
         delete_ids: list[tuple[int,]] = []
 
-        for item_id, ping_ms in results.items():
+        for item_id, info in results.items():
             if item_id not in existing_fails:
                 continue
+            ping_ms = info["ping_ms"]
             if ping_ms is not None:
-                healthy_updates.append((ping_ms, now, item_id))
+                if table == "configs":
+                    s_ip = info["server_ip"]
+                    c_code = info["country_code"]
+                    clean_ip = s_ip.strip() if (s_ip and s_ip.strip()) else None
+                    clean_cc = c_code.strip().upper() if (c_code and c_code.strip()) else None
+                    healthy_configs.append((ping_ms, clean_ip, clean_cc, now, item_id))
+                else:
+                    healthy_proxies.append((ping_ms, now, item_id))
             else:
                 new_fails = existing_fails[item_id] + 1
                 if new_fails >= MAX_FAILED_PINGS:
@@ -52,10 +64,24 @@ async def batch_update_health_status(table: str, results: dict[int, Optional[int
                 else:
                     degraded_updates.append((new_fails, now, item_id))
 
-        if healthy_updates:
+        if healthy_proxies:
             await conn.executemany(
-                f"UPDATE {table} SET ping_ms = ?, is_active = 1, failed_checks = 0, last_checked_at = ? WHERE id = ?",
-                healthy_updates
+                "UPDATE proxies SET ping_ms = ?, is_active = 1, failed_checks = 0, last_checked_at = ? WHERE id = ?",
+                healthy_proxies
+            )
+        if healthy_configs:
+            await conn.executemany(
+                """
+                UPDATE configs
+                SET ping_ms = ?,
+                    server_ip = COALESCE(?, server_ip),
+                    country_code = COALESCE(?, country_code),
+                    is_active = 1,
+                    failed_checks = 0,
+                    last_checked_at = ?
+                WHERE id = ?
+                """,
+                healthy_configs
             )
         if degraded_updates:
             await conn.executemany(
@@ -84,7 +110,7 @@ async def _recheck_table_items(table_name: str, label_fa: str) -> None:
             return
 
         targets: list[tuple[int, str, int]] = []
-        results: dict[int, Optional[int]] = {}
+        results: dict[int, ConfigCheckResult] = {}
 
         for item in items:
             hp = (
@@ -95,11 +121,20 @@ async def _recheck_table_items(table_name: str, label_fa: str) -> None:
             if hp:
                 targets.append((item["id"], hp[0], hp[1]))
             else:
-                results[item["id"]] = None
+                results[item["id"]] = {"ping_ms": None, "server_ip": None, "country_code": None}
 
         if targets:
-            ping_map = await batch_tcp_ping(targets)
-            results.update(ping_map)
+            if table_name == "configs":
+                check_map = await batch_check_configs(
+                    targets=targets,
+                    calibrate_for_iran=True,
+                    resolve_geo=True,
+                )
+                results.update(check_map)
+            else:
+                ping_map = await batch_tcp_ping(targets)
+                for item_id, ping in ping_map.items():
+                    results[item_id] = {"ping_ms": ping, "server_ip": None, "country_code": None}
 
         await batch_update_health_status(table_name, results)
         logger.info(f"پینگ‌گیری ۲ ساعته {len(items)} {label_fa} با موفقیت انجام شد.")
@@ -108,10 +143,7 @@ async def _recheck_table_items(table_name: str, label_fa: str) -> None:
 
 
 async def recheck_all_proxies_and_configs() -> None:
-    """
-    تست پینگ دوره‌ای هر ۲ ساعت یک‌بار:
-    ابتدا پروکسی‌ها و سپس کانفیگ‌ها به صورت ایزوله تست و در دیتابیس به‌روزرسانی می‌شوند.
-    """
+    """تست پینگ دوره‌ای هر ۲ ساعت یک‌بار"""
     logger.info("شروع چرخه پینگ‌گیری ۲ ساعته پروکسی‌ها و کانفیگ‌ها...")
     await _recheck_table_items("proxies", "پروکسی")
     await _recheck_table_items("configs", "کانفیگ")
@@ -149,7 +181,6 @@ def setup_scheduler() -> AsyncIOScheduler:
         },
     )
 
-    # ۱. اجرای پینگ‌گیری پروکسی‌ها و کانفیگ‌ها هر ۲ ساعت
     scheduler.add_job(
         recheck_all_proxies_and_configs,
         trigger=IntervalTrigger(hours=PING_INTERVAL_HOURS, timezone=TEHRAN_TZ),
@@ -158,7 +189,6 @@ def setup_scheduler() -> AsyncIOScheduler:
         replace_existing=True,
     )
 
-    # ۲. اجرای دریافت آی‌پی کلودفلر هر ۲ ساعت (با ۵ دقیقه اختلاف فاز برای پخش شدن بار شبکه)
     first_cf_run = now_tehran() + timedelta(minutes=5)
     scheduler.add_job(
         refresh_cloudflare_ips,
@@ -172,7 +202,6 @@ def setup_scheduler() -> AsyncIOScheduler:
         replace_existing=True,
     )
 
-    # ۳. بررسی انقضای ۱۴ روزه هر ۱ ساعت به وقت تهران
     scheduler.add_job(
         cleanup_expired_records,
         trigger=IntervalTrigger(hours=1, timezone=TEHRAN_TZ),

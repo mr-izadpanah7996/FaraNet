@@ -1,6 +1,7 @@
 import aiosqlite
 from config import DB_PATH
 
+
 async def get_connection() -> aiosqlite.Connection:
     """
     ایجاد اتصال غیرهم‌زمان به SQLite با تنظیمات بهینه‌شده برای هم‌زمانی بالا
@@ -16,8 +17,23 @@ async def get_connection() -> aiosqlite.Connection:
     await conn.execute("PRAGMA cache_size=-64000;")  # اختصاص ۶۴ مگابایت کش در رم
     return conn
 
+
+async def _migrate_configs_table(conn: aiosqlite.Connection) -> None:
+    """
+    افزودن ایمن ستون‌های server_ip و country_code به دیتابیس‌های موجود
+    بدون نیاز به حذف داده‌های فعلی کاربران و کانفیگ‌ها.
+    """
+    cur = await conn.execute("PRAGMA table_info(configs);")
+    columns = {row["name"] for row in await cur.fetchall()}
+
+    if "server_ip" not in columns:
+        await conn.execute("ALTER TABLE configs ADD COLUMN server_ip TEXT;")
+    if "country_code" not in columns:
+        await conn.execute("ALTER TABLE configs ADD COLUMN country_code TEXT;")
+
+
 async def init_db() -> None:
-    """ساخت جداول، محدودیت‌های یکپارچگی داده و ایندکس‌های بهینه"""
+    """ساخت جداول، محدودیت‌های یکپارچگی داده، مایگریشن ایمن و ایندکس‌های بهینه"""
     conn = await get_connection()
     try:
         await conn.executescript(
@@ -63,11 +79,13 @@ async def init_db() -> None:
                 last_checked_at TEXT NOT NULL
             );
 
-            -- ۵. جدول کانفیگ‌های رایگان V2Ray (vless و vmess)
+            -- ۵. جدول کانفیگ‌های رایگان V2Ray (vless و vmess) با اطلاعات IP و کشور سرور
             CREATE TABLE IF NOT EXISTS configs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 uri TEXT UNIQUE NOT NULL,
                 protocol TEXT NOT NULL CHECK (protocol IN ('vless', 'vmess')),
+                server_ip TEXT,
+                country_code TEXT,
                 ping_ms INTEGER NOT NULL CHECK (ping_ms >= 0),
                 is_active INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
                 failed_checks INTEGER NOT NULL DEFAULT 0 CHECK (failed_checks >= 0),
@@ -118,6 +136,7 @@ async def init_db() -> None:
             CREATE INDEX IF NOT EXISTS idx_emergency_unused ON emergency_configs(is_used, id ASC);
             """
         )
+        await _migrate_configs_table(conn)
         await conn.commit()
     finally:
         await conn.close()

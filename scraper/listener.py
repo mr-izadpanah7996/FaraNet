@@ -18,7 +18,7 @@ from scraper.parser import (
     extract_configs,
     clean_discount_text,
 )
-from scraper.health_checker import batch_tcp_ping
+from scraper.health_checker import batch_tcp_ping, batch_check_configs
 
 logger = logging.getLogger(__name__)
 
@@ -52,13 +52,10 @@ async def _get_cached_sources() -> list[dict]:
 
 
 def _normalize_channel_id(identifier: str) -> tuple[Optional[int], Optional[str]]:
-    """
-    تبدیل شناسه کانال به آیدی عددی استاندارد تلگرام (-100...) یا یوزرنیم نرمال‌شده.
-    """
+    """تبدیل شناسه کانال به آیدی عددی استاندارد تلگرام (-100...) یا یوزرنیم نرمال‌شده"""
     clean = identifier.strip()
     if clean.lstrip("-").isdigit():
         num = int(clean)
-        # اگر ادمین آیدی کانال خصوصی را بدون پیشوند -100 وارد کرده بود، استانداردسازی می‌شود
         if num > 0:
             num = int(f"-100{num}")
         return num, None
@@ -66,9 +63,7 @@ def _normalize_channel_id(identifier: str) -> tuple[Optional[int], Optional[str]
 
 
 async def _match_source_channel_types(event: events.NewMessage.Event) -> list[str]:
-    """
-    تطبیق سریع پیام دریافتی با کانال‌های منبع ثبت‌شده در دیتابیس با کمترین درخواست به تلگرام.
-    """
+    """تطبیق سریع پیام دریافتی با کانال‌های منبع ثبت‌شده در دیتابیس"""
     sources = await _get_cached_sources()
     if not sources:
         return []
@@ -90,7 +85,6 @@ async def _match_source_channel_types(event: events.NewMessage.Event) -> list[st
             else:
                 need_username_lookup = True
 
-    # فقط اگر یوزرنیمی در کش نگاشت نشده بود، یک‌بار اطلاعات چت گرفته می‌شود
     if need_username_lookup:
         try:
             chat = await event.get_chat()
@@ -109,10 +103,7 @@ async def _match_source_channel_types(event: events.NewMessage.Event) -> list[st
 
 
 def _extract_full_searchable_text(event: events.NewMessage.Event) -> str:
-    """
-    ترکیب متن پیام با لینک‌های پنهان‌شده داخل Hyperlinkهای تلگرام (MessageEntityTextUrl)
-    تا پروکسی‌هایی که پشت متن‌هایی مثل «اتصال به پروکسی» مخفی شده‌اند از دست نروند.
-    """
+    """ترکیب متن پیام با لینک‌های پنهان‌شده داخل Hyperlinkهای تلگرام"""
     raw_text = event.raw_text or ""
     hidden_urls: list[str] = []
 
@@ -121,7 +112,6 @@ def _extract_full_searchable_text(event: events.NewMessage.Event) -> str:
             if isinstance(entity, MessageEntityTextUrl) and entity.url:
                 hidden_urls.append(entity.url)
             elif isinstance(entity, MessageEntityUrl):
-                # خود متن URL در raw_text هست، اما برای اطمینان استخراج می‌شود
                 pass
 
     if hidden_urls:
@@ -134,7 +124,6 @@ async def _process_proxies(text: str) -> None:
     if not proxies:
         return
 
-    # تست اتصال موازی تمام پروکسی‌های پیام در چند ثانیه
     targets = [(idx, item["host"], item["port"]) for idx, item in enumerate(proxies)]
     ping_results = await batch_tcp_ping(targets)
 
@@ -153,18 +142,28 @@ async def _process_configs(text: str) -> None:
     if not configs:
         return
 
-    # تست اتصال موازی تمام کانفیگ‌های پیام
     targets = [(idx, item["host"], item["port"]) for idx, item in enumerate(configs)]
-    ping_results = await batch_tcp_ping(targets)
+    check_results = await batch_check_configs(
+        targets=targets,
+        calibrate_for_iran=True,
+        resolve_geo=True,
+    )
 
     saved_count = 0
-    for idx, ping in ping_results.items():
+    for idx, info in check_results.items():
+        ping = info["ping_ms"]
         if ping is not None:
-            await upsert_config(configs[idx]["uri"], configs[idx]["protocol"], ping)
+            await upsert_config(
+                uri=configs[idx]["uri"],
+                protocol=configs[idx]["protocol"],
+                ping_ms=ping,
+                server_ip=info["server_ip"],
+                country_code=info["country_code"],
+            )
             saved_count += 1
 
     if saved_count:
-        logger.info(f"تعداد {saved_count} کانفیگ سالم ذخیره/آپدیت شد.")
+        logger.info(f"تعداد {saved_count} کانفیگ سالم همراه با GeoIP ذخیره/آپدیت شد.")
 
 
 async def _process_discounts(text: str) -> None:
@@ -182,7 +181,6 @@ def register_handlers(client: TelegramClient) -> None:
 
     @client.on(events.NewMessage(incoming=True))
     async def on_new_channel_message(event: events.NewMessage.Event) -> None:
-        # نادیده گرفتن پیام‌های چت خصوصی کاربران
         if event.is_private:
             return
 
@@ -203,7 +201,6 @@ def register_handlers(client: TelegramClient) -> None:
             if "config" in matched_types:
                 tasks.append(_process_configs(full_text))
             if "discount" in matched_types:
-                # برای کد تخفیف فقط از متن اصلی پیام استفاده می‌شود تا لینک‌های تبلیغاتی اضافه نشوند
                 tasks.append(_process_discounts(raw_text))
 
             if tasks:
