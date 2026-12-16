@@ -7,7 +7,8 @@ from aiogram.fsm.context import FSMContext
 from aiogram.types import Message, CallbackQuery
 
 from config import CONFIGS_PER_PAGE
-from database.repositories import get_active_configs
+from database.repositories import get_active_configs, get_latest_config_check_time
+from scraper.parser import get_config_transport_label
 from bot.keyboards.user_kb import get_pagination_keyboard
 
 logger = logging.getLogger(__name__)
@@ -91,32 +92,65 @@ def _format_server_location(country_code: Optional[str]) -> str:
     return f"{flag} {name_fa}"
 
 
-def _detect_protocol_badge(uri: str) -> str:
-    """تشخیص نوع پروتکل کانفیگ برای نمایش خوانا به کاربر"""
+def _format_check_time(ts_str: Optional[str]) -> str:
+    """استخراج ساعت و دقیقه خوانا (HH:MM) از زمان آخرین تست سلامت"""
+    if not ts_str or not ts_str.strip():
+        return ""
+    clean = ts_str.strip()
+    parts = clean.split(" ")
+    if len(parts) >= 2 and len(parts[1]) >= 5:
+        return parts[1][:5]
+    return clean[:16]
+
+
+def _detect_protocol_badge(uri: str, protocol: Optional[str] = None) -> str:
+    """تشخیص پروتکل به همراه نوع شبکه و امنیت (مثل VLESS • Reality یا VLESS • WS+TLS)"""
     lower = uri.lower()
     if lower.startswith("vless://"):
-        return "VLESS"
-    if lower.startswith("vmess://"):
-        return "VMess"
-    if lower.startswith("trojan://"):
-        return "Trojan"
-    if lower.startswith(("ss://", "ssr://")):
-        return "Shadowsocks"
-    if lower.startswith(("hy2://", "hysteria2://")):
-        return "Hysteria2"
-    if lower.startswith("tuic://"):
-        return "TUIC"
-    return "V2Ray"
+        base_proto = "VLESS"
+        proto_key = "vless"
+    elif lower.startswith("vmess://"):
+        base_proto = "VMess"
+        proto_key = "vmess"
+    elif lower.startswith("trojan://"):
+        base_proto = "Trojan"
+        proto_key = "trojan"
+    elif lower.startswith(("ss://", "ssr://")):
+        base_proto = "Shadowsocks"
+        proto_key = "ss"
+    elif lower.startswith(("hy2://", "hysteria2://")):
+        base_proto = "Hysteria2"
+        proto_key = "hysteria2"
+    elif lower.startswith("tuic://"):
+        base_proto = "TUIC"
+        proto_key = "tuic"
+    else:
+        base_proto = "V2Ray"
+        proto_key = (protocol or "").lower().strip()
+
+    transport = get_config_transport_label(uri, proto_key)
+    if transport:
+        return f"{base_proto} • {transport}"
+    return base_proto
 
 
-def _build_configs_message_text(configs: list[dict], total_count: int, page: int) -> str:
-    """ساخت متن پیام حاوی ۴ کانفیگ به همراه موقعیت، IP سرور، پینگ تخمینی ایران و کپی تک‌لمسی"""
+def _build_configs_message_text(
+    configs: list[dict],
+    total_count: int,
+    page: int,
+    last_check_time: Optional[str] = None,
+) -> str:
+    """ساخت متن پیام حاوی ۴ کانفیگ به همراه موقعیت، آی‌پی سرور، پینگ واقعی و کپی تک‌لمسی"""
     start_idx = page * CONFIGS_PER_PAGE + 1
     end_idx = page * CONFIGS_PER_PAGE + len(configs)
 
+    time_display = _format_check_time(last_check_time)
+    time_line = f"🕒 آخرین تست سلامت: <b>{html.escape(time_display)}</b> (به وقت تهران)\n" if time_display else ""
+
     header = (
         "🚀 <b>کانفیگ‌های پرسرعت و فعال V2Ray</b>\n\n"
-        "✅ تمامی کانفیگ‌ها تست اتصال شده‌اند و به ترتیب <b>کمترین پینگ</b> چیده شده‌اند.\n"
+        "✅ تمامی کانفیگ‌ها تست اتصال واقعی شده‌اند و به ترتیب <b>کمترین پینگ</b> چیده شده‌اند.\n"
+        f"{time_line}"
         f"📊 تعداد کل کانفیگ‌های فعال: <b>{total_count}</b> عدد | "
         f"نمایش: <b>{start_idx} تا {end_idx}</b>\n"
         "💡 <i>برای کپی شدن خودکار، روی متن هر کانفیگ ضربه بزنید:</i>\n"
@@ -133,16 +167,16 @@ def _build_configs_message_text(configs: list[dict], total_count: int, page: int
             continue
 
         ping_ms = cfg.get("ping_ms", 0)
-        proto = _detect_protocol_badge(raw_uri)
+        proto_badge = _detect_protocol_badge(raw_uri, cfg.get("protocol"))
         location_label = _format_server_location(cfg.get("country_code"))
         server_ip = (cfg.get("server_ip") or "").strip()
         escaped_uri = html.escape(raw_uri)
 
         # استفاده از علامت راست‌به‌چپ (\u200f) برای جلوگیری از به‌هم‌ریختگی ترتیب نمایش در موبایل
-        ip_line = f"\u200f🌐 سرور: <code>{html.escape(server_ip)}</code>\n" if server_ip else ""
+        ip_line = f"\u200f🌐 آی‌پی سرور: <code>{html.escape(server_ip)}</code>\n" if server_ip else ""
 
         item_block = (
-            f"\u200f🔹 <b>{idx}. [{proto}]</b> | {location_label} | ⚡ پینگ: <b>{ping_ms}ms</b>\n"
+            f"\u200f🔹 <b>{idx}. [{proto_badge}]</b> | {location_label} | ⚡ پینگ: <b>{ping_ms}ms</b>\n"
             f"{ip_line}"
             f"<code>{escaped_uri}</code>\n\n"
         )
@@ -182,7 +216,13 @@ async def show_configs_first_page(message: Message, state: FSMContext) -> None:
         )
         return
 
-    text = _build_configs_message_text(configs=configs, total_count=total_count, page=0)
+    last_check = await get_latest_config_check_time()
+    text = _build_configs_message_text(
+        configs=configs,
+        total_count=total_count,
+        page=0,
+        last_check_time=last_check,
+    )
     kb = get_pagination_keyboard(
         prefix="configs_page",
         page=0,
@@ -224,7 +264,13 @@ async def paginate_configs(callback: CallbackQuery) -> None:
         await callback.answer("در این صفحه کانفیگی یافت نشد.", show_alert=True)
         return
 
-    text = _build_configs_message_text(configs=configs, total_count=total_count, page=page)
+    last_check = await get_latest_config_check_time()
+    text = _build_configs_message_text(
+        configs=configs,
+        total_count=total_count,
+        page=page,
+        last_check_time=last_check,
+    )
     kb = get_pagination_keyboard(
         prefix="configs_page",
         page=page,

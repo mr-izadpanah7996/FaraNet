@@ -348,7 +348,7 @@ async def upsert_config(
 
 
 async def get_active_configs(offset: int = 0, limit: int = 4) -> tuple[list[dict], int]:
-    """دریافت کانفیگ‌های فعال مرتب‌شده از پایین‌ترین به بالاترین پینگ"""
+    """دریافت کانفیگ‌های فعال مرتب‌شده از پایین‌ترین به بالاترین پینگ واقعی"""
     conn = await get_connection()
     try:
         count_cur = await conn.execute("SELECT COUNT(*) as cnt FROM configs WHERE is_active = 1")
@@ -363,8 +363,21 @@ async def get_active_configs(offset: int = 0, limit: int = 4) -> tuple[list[dict
         await conn.close()
 
 
+async def get_latest_config_check_time() -> Optional[str]:
+    """دریافت زمان آخرین تست سلامت ثبت‌شده برای کانفیگ‌های فعال"""
+    conn = await get_connection()
+    try:
+        cur = await conn.execute(
+            "SELECT MAX(last_checked_at) as latest FROM configs WHERE is_active = 1"
+        )
+        row = await cur.fetchone()
+        return row["latest"] if (row and row["latest"]) else None
+    finally:
+        await conn.close()
+
+
 async def get_all_items_for_recheck(table: str) -> list[dict]:
-    """واکشی تمام رکوردهای جدول برای تست پینگ دوره‌ای ۲ ساعته"""
+    """واکشی تمام رکوردهای جدول برای تست سلامت دوره‌ای ۴۵ دقیقه‌ای"""
     if table not in ALLOWED_TABLES:
         raise ValueError(f"نام جدول نامعتبر است: {table}")
 
@@ -378,7 +391,7 @@ async def get_all_items_for_recheck(table: str) -> list[dict]:
 
 async def update_health_status(table: str, item_id: int, ping_ms: Optional[int]) -> None:
     """
-    به‌روزرسانی اتمیک وضعیت سلامت پس از پینگ ۲ ساعته:
+    به‌روزرسانی اتمیک وضعیت سلامت پس از تست ۴۵ دقیقه‌ای:
     - در صورت پاسخ: فعال‌سازی و ریست شدن شمارنده خطا
     - در صورت قطع بودن: غیرفعال‌سازی موقت و حذف قطعی پس از ۳ خطای متوالی
     """
@@ -512,17 +525,16 @@ async def add_emergency_configs(config_lines: list[str]) -> int:
 
 
 async def cleanup_expired_data() -> dict:
-    """حذف خودکار تمام پروکسی‌ها، کانفیگ‌ها و کدهای تخفیف قدیمی‌تر از ۱۴ روز به وقت تهران"""
+    """
+    حذف خودکار کدهای تخفیف قدیمی‌تر از بازه انقضا (۷ روز) به وقت تهران.
+    حذف پروکسی‌ها و کانفیگ‌ها بر اساس زمان نیست و صرفاً از طریق تست سلامت (۳ خطای متوالی) انجام می‌شود.
+    """
     cutoff = expiry_threshold_str()
     conn = await get_connection()
     try:
-        p_cur = await conn.execute("DELETE FROM proxies WHERE created_at < ?", (cutoff,))
-        c_cur = await conn.execute("DELETE FROM configs WHERE created_at < ?", (cutoff,))
         d_cur = await conn.execute("DELETE FROM discounts WHERE created_at < ?", (cutoff,))
         await conn.commit()
         return {
-            "proxies_deleted": p_cur.rowcount,
-            "configs_deleted": c_cur.rowcount,
             "discounts_deleted": d_cur.rowcount,
         }
     finally:

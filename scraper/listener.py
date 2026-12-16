@@ -18,7 +18,7 @@ from scraper.parser import (
     extract_configs,
     clean_discount_text,
 )
-from scraper.health_checker import batch_tcp_ping, batch_check_configs
+from scraper.health_checker import batch_tcp_ping, batch_check_configs_xray
 
 logger = logging.getLogger(__name__)
 
@@ -142,10 +142,13 @@ async def _process_configs(text: str) -> None:
     if not configs:
         return
 
-    targets = [(idx, item["host"], item["port"]) for idx, item in enumerate(configs)]
-    check_results = await batch_check_configs(
+    # تست واقعی اتصال با Xray-core به همراه استخراج IP و کشور سرور
+    targets = [
+        (idx, item["uri"], item["protocol"], item["host"], item["port"])
+        for idx, item in enumerate(configs)
+    ]
+    check_results = await batch_check_configs_xray(
         targets=targets,
-        calibrate_for_iran=True,
         resolve_geo=True,
     )
 
@@ -163,7 +166,7 @@ async def _process_configs(text: str) -> None:
             saved_count += 1
 
     if saved_count:
-        logger.info(f"تعداد {saved_count} کانفیگ سالم همراه با GeoIP ذخیره/آپدیت شد.")
+        logger.info(f"تعداد {saved_count} کانفیگ سالم (تست واقعی Xray) همراه با GeoIP ذخیره/آپدیت شد.")
 
 
 async def _process_discounts(text: str) -> None:

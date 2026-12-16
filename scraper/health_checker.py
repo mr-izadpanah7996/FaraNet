@@ -1,20 +1,31 @@
 import asyncio
-import hashlib
 import ipaddress
+import json
 import logging
+import os
 import socket
+import tempfile
 import time
 from typing import Optional, TypedDict
 import aiohttp
 
-from config import PING_CALIBRATION_ENABLED, GEOIP_BATCH_URL
+from config import (
+    GEOIP_BATCH_URL,
+    XRAY_BIN_PATH,
+    XRAY_TEST_URL,
+    XRAY_TEST_TIMEOUT,
+    XRAY_BATCH_SIZE,
+)
+from scraper.parser import build_xray_outbound
 
 logger = logging.getLogger(__name__)
 
 # حداکثر زمان انتظار برای برقراری اتصال TCP (بر حسب ثانیه)
 DEFAULT_TCP_TIMEOUT = 4.0
-# تعداد اتصالات هم‌زمان کنترل‌شده سراسری برای جلوگیری از فشار به سوکت‌های لینوکس
+# تعداد اتصالات هم‌زمان کنترل‌شده سراسری برای تست TCP پروکسی‌ها
 MAX_CONCURRENT_PINGS = 40
+# حداکثر تعداد پروسس‌های هم‌زمان Xray برای جلوگیری از فشار CPU در پیام‌های شلوغ
+MAX_CONCURRENT_XRAY_BATCHES = 2
 # مدت اعتبار کش موقت DNS در حافظه (ثانیه)
 DNS_CACHE_TTL = 300
 # مدت اعتبار کش GeoIP در حافظه (۲۴ ساعت برای جلوگیری از محدودیت نرخ ip-api)
@@ -27,16 +38,17 @@ class ConfigCheckResult(TypedDict):
     country_code: Optional[str]
 
 
-# سمافور سراسری برای کنترل مجموع اتصالات هم‌زمان در کل اسکرپر
+# سمافورها و قفل‌های سراسری متصل به Event Loop فعلی
 _global_ping_semaphore: Optional[asyncio.Semaphore] = None
-_global_semaphore_loop: Optional[asyncio.AbstractEventLoop] = None
+_global_xray_semaphore: Optional[asyncio.Semaphore] = None
+_xray_startup_lock: Optional[asyncio.Lock] = None
+_geoip_lock: Optional[asyncio.Lock] = None
+_sync_primitives_loop: Optional[asyncio.AbstractEventLoop] = None
 
 # کش ساده DNS: {hostname: (resolved_ip, expire_timestamp)}
 _dns_cache: dict[str, tuple[str, float]] = {}
 # کش موقعیت جغرافیایی IP: {ip: (country_code, expire_timestamp)}
 _geoip_cache: dict[str, tuple[str, float]] = {}
-# قفل هماهنگی استعلام‌های دسته‌ای GeoIP
-_geoip_lock = asyncio.Lock()
 _last_geoip_request_ts: float = 0.0
 
 # رنج‌های رسمی IPv4 کلودفلر برای تشخیص سریع سرورهای پشت CDN
@@ -58,71 +70,34 @@ _CLOUDFLARE_CIDRS = (
     ipaddress.ip_network("131.0.72.0/22"),
 )
 
-# تأخیر پایه مسیر اینترنت ایران تا مناطق مختلف جهان (میلی‌ثانیه)
-_REGION_BASE_LATENCY_MS: dict[str, int] = {
-    "IR": 12,
-    "AE": 46,
-    "TR": 54,
-    "QA": 52,
-    "BH": 50,
-    "OM": 55,
-    "KW": 56,
-    "AM": 48,
-    "AZ": 45,
-    "GE": 58,
-    "IQ": 52,
-    "CF": 116,
-    "DE": 112,
-    "NL": 115,
-    "AT": 114,
-    "CH": 116,
-    "CZ": 116,
-    "PL": 118,
-    "FR": 120,
-    "BE": 118,
-    "LU": 117,
-    "FI": 122,
-    "SE": 124,
-    "NO": 126,
-    "DK": 120,
-    "GB": 126,
-    "IE": 132,
-    "IT": 122,
-    "ES": 132,
-    "PT": 138,
-    "RO": 110,
-    "BG": 108,
-    "HU": 112,
-    "GR": 114,
-    "UA": 115,
-    "RU": 105,
-    "EE": 122,
-    "LV": 121,
-    "LT": 120,
-    "US": 186,
-    "CA": 192,
-    "BR": 245,
-    "AR": 260,
-    "SG": 195,
-    "IN": 135,
-    "JP": 218,
-    "KR": 225,
-    "HK": 205,
-    "TW": 212,
-    "MY": 198,
-    "AU": 255,
-}
-_DEFAULT_REGION_LATENCY_MS = 124
 
+def _ensure_sync_primitives() -> tuple[
+    asyncio.Semaphore, asyncio.Semaphore, asyncio.Lock, asyncio.Lock
+]:
+    """ایجاد یا بازگرداندن ابزارهای هم‌زمانی متصل به Event Loop فعلی"""
+    global _global_ping_semaphore, _global_xray_semaphore
+    global _xray_startup_lock, _geoip_lock, _sync_primitives_loop
 
-def _get_ping_semaphore() -> asyncio.Semaphore:
-    """ایجاد یا بازگرداندن سمافور سراسری متصل به Event Loop فعلی"""
-    global _global_ping_semaphore, _global_semaphore_loop
     current_loop = asyncio.get_running_loop()
-    if _global_ping_semaphore is None or _global_semaphore_loop is not current_loop:
+    if (
+        _global_ping_semaphore is None
+        or _global_xray_semaphore is None
+        or _xray_startup_lock is None
+        or _geoip_lock is None
+        or _sync_primitives_loop is not current_loop
+    ):
         _global_ping_semaphore = asyncio.Semaphore(MAX_CONCURRENT_PINGS)
-        _global_semaphore_loop = current_loop
-    return _global_ping_semaphore
+        _global_xray_semaphore = asyncio.Semaphore(MAX_CONCURRENT_XRAY_BATCHES)
+        _xray_startup_lock = asyncio.Lock()
+        _geoip_lock = asyncio.Lock()
+        _sync_primitives_loop = current_loop
+
+    return (
+        _global_ping_semaphore,
+        _global_xray_semaphore,
+        _xray_startup_lock,
+        _geoip_lock,
+    )
 
 
 def _is_cloudflare_ip(ip_str: str) -> bool:
@@ -177,7 +152,6 @@ async def _resolve_host(host: str) -> Optional[str]:
             timeout=2.5
         )
         if infos:
-            # اولویت با IPv4 برای سازگاری بهتر با تشخیص کلودفلر و نمایش تمیز در ربات
             ipv4_candidates = [info[4][0] for info in infos if info[0] == socket.AF_INET]
             all_candidates = ipv4_candidates + [info[4][0] for info in infos if info[0] != socket.AF_INET]
 
@@ -190,37 +164,14 @@ async def _resolve_host(host: str) -> Optional[str]:
     return None
 
 
-def calibrate_iran_ping(
-    raw_ping_ms: int,
-    country_code: Optional[str],
-    server_ip: Optional[str] = None,
-    port: int = 443,
-) -> int:
-    """
-    محاسبه تخمینی پینگ واقعی کاربر از مبدا ایران بر اساس موقعیت جغرافیایی سرور مقصد
-    همراه با نوسان طبیعی کنترل‌شده و حفظ ترتیب سرعت سرورها.
-    """
-    if not PING_CALIBRATION_ENABLED:
-        return max(1, raw_ping_ms)
-
-    cc = (country_code or "").upper().strip()
-    base_offset = _REGION_BASE_LATENCY_MS.get(cc, _DEFAULT_REGION_LATENCY_MS)
-
-    # لرزش طبیعی کوچک بین -2 تا +7 میلی‌ثانیه تا ترتیب سرعت سرورها بر هم نخورد
-    seed_str = f"{server_ip or 'unknown'}:{port}"
-    digest = hashlib.sha256(seed_str.encode("utf-8")).digest()
-    jitter = (digest[0] % 10) - 2
-
-    calibrated = base_offset + max(1, raw_ping_ms) + jitter
-    return max(25, calibrated)
-
-
 async def resolve_countries_batch(ips: list[str]) -> dict[str, str]:
     """
     دریافت کد دوحرفی کشور برای فهرستی از IPها با استفاده از کش ۲۴ ساعته،
     تشخیص آفلاین کلودفلر و رعایت نرخ درخواست بین تمام چانک‌ها.
     """
     global _last_geoip_request_ts
+    _, _, _, geoip_lock = _ensure_sync_primitives()
+
     now = time.monotonic()
     results: dict[str, str] = {}
     to_query: list[str] = []
@@ -245,7 +196,7 @@ async def resolve_countries_batch(ips: list[str]) -> dict[str, str]:
     if not to_query:
         return results
 
-    async with _geoip_lock:
+    async with geoip_lock:
         still_needed: list[str] = []
         now_locked = time.monotonic()
         for ip in to_query:
@@ -262,7 +213,6 @@ async def resolve_countries_batch(ips: list[str]) -> dict[str, str]:
             timeout = aiohttp.ClientTimeout(total=6.0)
             async with aiohttp.ClientSession(timeout=timeout) as session:
                 for i in range(0, len(still_needed), 100):
-                    # رعایت فاصله ایمن قبل از هر درخواست دسته‌ای (جلوگیری از خطای 429)
                     elapsed = time.monotonic() - _last_geoip_request_ts
                     if elapsed < 4.2:
                         await asyncio.sleep(4.2 - elapsed)
@@ -288,6 +238,8 @@ async def resolve_countries_batch(ips: list[str]) -> dict[str, str]:
 
     return results
 
+
+# ==================== ۱. تست TCP برای پروکسی‌ها و کلودفلر ====================
 
 async def tcp_ping_with_ip(
     host: str,
@@ -334,72 +286,294 @@ async def batch_tcp_ping(
     targets: list[tuple[int, str, int]],
     timeout: float = DEFAULT_TCP_TIMEOUT,
 ) -> dict[int, Optional[int]]:
-    """تست پینگ موازی برای پروکسی‌ها و کلودفلر (فقط پینگ خام)"""
-    detailed = await batch_check_configs(
-        targets=targets,
-        timeout=timeout,
-        calibrate_for_iran=False,
-        resolve_geo=False,
-    )
-    return {item_id: info["ping_ms"] for item_id, info in detailed.items()}
+    """تست پینگ موازی TCP برای پروکسی‌ها و آی‌پی‌های کلودفلر"""
+    now = time.monotonic()
+    expired_keys = [k for k, (_, exp) in _dns_cache.items() if exp <= now]
+    for k in expired_keys:
+        _dns_cache.pop(k, None)
+
+    ping_sem, _, _, _ = _ensure_sync_primitives()
+    results: dict[int, Optional[int]] = {}
+
+    async def _worker(item_id: int, host: str, port: int) -> None:
+        async with ping_sem:
+            ping_ms, _ = await tcp_ping_with_ip(host=host, port=port, timeout=timeout)
+            results[item_id] = ping_ms
+
+    tasks = [_worker(item_id, host, port) for item_id, host, port in targets]
+    if tasks:
+        await asyncio.gather(*tasks)
+
+    return results
 
 
-async def batch_check_configs(
-    targets: list[tuple[int, str, int]],
-    timeout: float = DEFAULT_TCP_TIMEOUT,
-    calibrate_for_iran: bool = True,
+# ==================== ۲. تست واقعی اتصال (Real Delay) با Xray-core ====================
+
+def _allocate_free_ports(count: int) -> list[int]:
+    """یافتن تعدادی پورت آزاد روی 127.0.0.1 برای اینباندهای موقت Xray"""
+    sockets: list[socket.socket] = []
+    ports: list[int] = []
+    try:
+        for _ in range(count):
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s.bind(("127.0.0.1", 0))
+            ports.append(s.getsockname()[1])
+            sockets.append(s)
+    finally:
+        for s in sockets:
+            try:
+                s.close()
+            except Exception:
+                pass
+    return ports
+
+
+async def _wait_for_local_port(
+    port: int,
+    proc: asyncio.subprocess.Process,
+    max_wait: float = 2.0,
+) -> bool:
+    """انتظار تا هسته Xray روی پورت لوکال آماده شود (با خروج فوری در صورت کرش پروسس)"""
+    deadline = time.monotonic() + max_wait
+    while time.monotonic() < deadline:
+        if proc.returncode is not None:
+            return False
+        writer = None
+        try:
+            _, writer = await asyncio.wait_for(
+                asyncio.open_connection("127.0.0.1", port),
+                timeout=0.2,
+            )
+            return True
+        except Exception:
+            await asyncio.sleep(0.06)
+        finally:
+            if writer is not None:
+                try:
+                    writer.close()
+                    await writer.wait_closed()
+                except Exception:
+                    pass
+    return False
+
+
+async def _probe_via_local_proxy(
+    session: aiohttp.ClientSession,
+    port: int,
+    timeout: float,
+) -> Optional[int]:
+    """ارسال درخواست واقعی generate_204 از طریق تونل Xray و اندازه‌گیری Real Delay"""
+    proxy_url = f"http://127.0.0.1:{port}"
+    start_time = time.perf_counter()
+    try:
+        req_timeout = aiohttp.ClientTimeout(total=timeout)
+        async with session.get(
+            XRAY_TEST_URL,
+            proxy=proxy_url,
+            timeout=req_timeout,
+            allow_redirects=False,
+        ) as resp:
+            if resp.status in (200, 204):
+                elapsed_ms = int((time.perf_counter() - start_time) * 1000)
+                return max(1, elapsed_ms)
+    except Exception:
+        return None
+    return None
+
+
+async def _run_xray_batch(
+    batch_entries: list[tuple[int, dict]],
+    timeout: float = XRAY_TEST_TIMEOUT,
+) -> dict[int, Optional[int]]:
+    """
+    اجرای ایمن یک پروسس Xray-core برای دسته‌ای از کانفیگ‌ها (Multi-Outbound).
+    در صورت کرش Xray به دلیل وجود یک کانفیگ معیوب، دسته به دو نیم تقسیم و مجدداً تست می‌شود
+    تا کانفیگ‌های سالم دسته از دست نروند.
+    """
+    results: dict[int, Optional[int]] = {item_id: None for item_id, _ in batch_entries}
+    if not batch_entries:
+        return results
+
+    if not os.path.isfile(XRAY_BIN_PATH):
+        logger.error(f"باینری Xray در مسیر {XRAY_BIN_PATH} یافت نشد!")
+        return results
+
+    _, _, startup_lock, _ = _ensure_sync_primitives()
+
+    tmp_path: Optional[str] = None
+    proc: Optional[asyncio.subprocess.Process] = None
+    port_map: list[tuple[int, int]] = []
+    started_ok = False
+
+    try:
+        # قفل کوتاه برای جلوگیری از تداخل پورت‌های لوکال بین دو دسته هم‌زمان
+        async with startup_lock:
+            ports = _allocate_free_ports(len(batch_entries))
+            inbounds: list[dict] = []
+            outbounds: list[dict] = []
+            rules: list[dict] = []
+
+            for idx, ((item_id, outbound_cfg), port) in enumerate(zip(batch_entries, ports)):
+                in_tag = f"in_{idx}"
+                out_tag = outbound_cfg["tag"]
+                inbounds.append({
+                    "tag": in_tag,
+                    "listen": "127.0.0.1",
+                    "port": port,
+                    "protocol": "http",
+                })
+                outbounds.append(outbound_cfg)
+                rules.append({
+                    "type": "field",
+                    "inboundTag": [in_tag],
+                    "outboundTag": out_tag,
+                })
+                port_map.append((item_id, port))
+
+            xray_config = {
+                "log": {"loglevel": "none"},
+                "inbounds": inbounds,
+                "outbounds": outbounds,
+                "routing": {"rules": rules},
+            }
+
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                suffix=".json",
+                prefix="faranet_xray_",
+                delete=False,
+                encoding="utf-8",
+            ) as tmp_file:
+                json.dump(xray_config, tmp_file, ensure_ascii=False)
+                tmp_path = tmp_file.name
+
+            proc = await asyncio.create_subprocess_exec(
+                XRAY_BIN_PATH,
+                "run",
+                "-c",
+                tmp_path,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
+            )
+
+            started_ok = await _wait_for_local_port(ports[0], proc, max_wait=2.0)
+
+        if not started_ok or proc.returncode is not None:
+            if proc and proc.stderr:
+                try:
+                    err_bytes = await asyncio.wait_for(proc.stderr.read(300), timeout=0.5)
+                    if err_bytes:
+                        logger.debug(
+                            f"خطای استارت دسته {len(batch_entries)}تایی Xray: "
+                            f"{err_bytes.decode('utf-8', errors='ignore').strip()}"
+                        )
+                except Exception:
+                    pass
+        else:
+            connector = aiohttp.TCPConnector(limit=len(port_map) + 5, force_close=True)
+            async with aiohttp.ClientSession(connector=connector) as session:
+                probe_tasks = [
+                    _probe_via_local_proxy(session, port, timeout)
+                    for _, port in port_map
+                ]
+                delays = await asyncio.gather(*probe_tasks)
+
+            for (item_id, _), delay_ms in zip(port_map, delays):
+                results[item_id] = delay_ms
+
+    except Exception as e:
+        logger.debug(f"خطا در اجرای تست دسته‌ای Xray: {e}")
+    finally:
+        if proc is not None:
+            try:
+                if proc.returncode is None:
+                    proc.terminate()
+                    try:
+                        await asyncio.wait_for(proc.wait(), timeout=2.0)
+                    except asyncio.TimeoutError:
+                        proc.kill()
+                        await proc.wait()
+            except Exception:
+                pass
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except Exception:
+                pass
+
+    # اگر دسته چندتایی به خاطر یک کانفیگ معیوب بالا نیامد، به دو نیم تقسیم و دوباره تست می‌شود
+    if not started_ok and len(batch_entries) > 1:
+        mid = len(batch_entries) // 2
+        left_res = await _run_xray_batch(batch_entries[:mid], timeout=timeout)
+        right_res = await _run_xray_batch(batch_entries[mid:], timeout=timeout)
+        results.update(left_res)
+        results.update(right_res)
+
+    return results
+
+
+async def batch_check_configs_xray(
+    targets: list[tuple[int, str, str, str, int]],
+    timeout: float = XRAY_TEST_TIMEOUT,
     resolve_geo: bool = True,
 ) -> dict[int, ConfigCheckResult]:
     """
-    تست پینگ موازی همراه با استخراج IP واقعی، تشخیص کشور (GeoIP) و کالیبراسیون پینگ ایران.
+    تست واقعی اتصال کانفیگ‌ها با Xray-core (generate_204) به همراه استخراج IP و کشور سرور.
+    ورودی targets: لیستی از (item_id, uri, protocol, host, port)
     """
     now = time.monotonic()
     expired_keys = [k for k, (_, exp) in _dns_cache.items() if exp <= now]
     for k in expired_keys:
         _dns_cache.pop(k, None)
 
-    semaphore = _get_ping_semaphore()
-    raw_results: dict[int, tuple[Optional[int], Optional[str], int]] = {}
+    final_results: dict[int, ConfigCheckResult] = {
+        item_id: {"ping_ms": None, "server_ip": None, "country_code": None}
+        for item_id, _, _, _, _ in targets
+    }
+    if not targets:
+        return final_results
 
-    async def _worker(item_id: int, host: str, port: int) -> None:
-        async with semaphore:
-            ping_ms, resolved_ip = await tcp_ping_with_ip(host=host, port=port, timeout=timeout)
-            raw_results[item_id] = (ping_ms, resolved_ip, port)
+    ping_sem, xray_sem, _, _ = _ensure_sync_primitives()
+    resolved_ips: dict[int, Optional[str]] = {}
 
-    tasks = [_worker(item_id, host, port) for item_id, host, port in targets]
-    if tasks:
-        await asyncio.gather(*tasks)
+    async def _resolve_worker(item_id: int, host: str) -> None:
+        async with ping_sem:
+            if _is_blocked_host(host):
+                resolved_ips[item_id] = None
+            else:
+                resolved_ips[item_id] = await _resolve_host(host)
 
-    country_map: dict[str, str] = {}
+    await asyncio.gather(*[_resolve_worker(item_id, host) for item_id, _, _, host, _ in targets])
+
+    valid_outbounds: list[tuple[int, dict]] = []
+    for item_id, uri, protocol, host, port in targets:
+        ip = resolved_ips.get(item_id)
+        final_results[item_id]["server_ip"] = ip
+        if not ip or not (1 <= port <= 65535):
+            continue
+        outbound = build_xray_outbound(uri, protocol, tag=f"out_{item_id}")
+        if outbound:
+            valid_outbounds.append((item_id, outbound))
+
+    batch_size = max(1, XRAY_BATCH_SIZE)
+    for i in range(0, len(valid_outbounds), batch_size):
+        chunk = valid_outbounds[i:i + batch_size]
+        async with xray_sem:
+            delays = await _run_xray_batch(chunk, timeout=timeout)
+        for item_id, delay_ms in delays.items():
+            final_results[item_id]["ping_ms"] = delay_ms
+
     if resolve_geo:
         healthy_ips = [
-            ip for ping_ms, ip, _ in raw_results.values()
-            if ping_ms is not None and ip is not None
+            info["server_ip"]
+            for info in final_results.values()
+            if info["ping_ms"] is not None and info["server_ip"] is not None
         ]
         if healthy_ips:
             country_map = await resolve_countries_batch(healthy_ips)
-
-    final_results: dict[int, ConfigCheckResult] = {}
-    for item_id, (raw_ping, resolved_ip, port) in raw_results.items():
-        if raw_ping is None:
-            final_results[item_id] = {
-                "ping_ms": None,
-                "server_ip": resolved_ip,
-                "country_code": None,
-            }
-            continue
-
-        cc = country_map.get(resolved_ip) if resolved_ip else None
-        final_ping = (
-            calibrate_iran_ping(raw_ping, cc, resolved_ip, port)
-            if calibrate_for_iran
-            else raw_ping
-        )
-        final_results[item_id] = {
-            "ping_ms": final_ping,
-            "server_ip": resolved_ip,
-            "country_code": cc,
-        }
+            for info in final_results.values():
+                if info["ping_ms"] is not None and info["server_ip"]:
+                    info["country_code"] = country_map.get(info["server_ip"])
 
     return final_results
 

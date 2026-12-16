@@ -4,7 +4,11 @@ from typing import Optional
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.interval import IntervalTrigger
 
-from config import PING_INTERVAL_HOURS, MAX_FAILED_PINGS
+from config import (
+    PING_INTERVAL_MINUTES,
+    CLOUDFLARE_INTERVAL_HOURS,
+    MAX_FAILED_PINGS,
+)
 from utils.time_helper import TEHRAN_TZ, now_tehran, now_tehran_str
 from database.db import get_connection
 from database.repositories import (
@@ -13,7 +17,11 @@ from database.repositories import (
     cleanup_expired_data,
 )
 from scraper.parser import get_proxy_host_port, get_config_host_port
-from scraper.health_checker import ConfigCheckResult, batch_tcp_ping, batch_check_configs
+from scraper.health_checker import (
+    ConfigCheckResult,
+    batch_tcp_ping,
+    batch_check_configs_xray,
+)
 from scraper.cloudflare_fetcher import update_all_clean_ips
 
 logger = logging.getLogger(__name__)
@@ -22,15 +30,16 @@ logger = logging.getLogger(__name__)
 async def batch_update_health_status(
     table: str,
     results: dict[int, ConfigCheckResult]
-) -> None:
+) -> tuple[int, int, int]:
     """
-    به‌روزرسانی دسته‌ای و فوق‌سریع وضعیت سلامت تمام آیتم‌ها در یک تراکنش واحد
-    همراه با تکمیل خودکار server_ip و country_code برای کانفیگ‌ها.
+    به‌روزرسانی دسته‌ای و اتمیک وضعیت سلامت تمام آیتم‌ها در یک تراکنش واحد
+    همراه با حذف قطعی پس از ۳ تست ناموفق متوالی.
+    خروجی: (تعداد سالم، تعداد ناموفق موقت، تعداد حذف‌شده)
     """
     if table not in ALLOWED_TABLES:
         raise ValueError(f"نام جدول نامعتبر است: {table}")
     if not results:
-        return
+        return 0, 0, 0
 
     conn = await get_connection()
     now = now_tehran_str()
@@ -95,6 +104,8 @@ async def batch_update_health_status(
             )
 
         await conn.commit()
+        healthy_count = len(healthy_configs) if table == "configs" else len(healthy_proxies)
+        return healthy_count, len(degraded_updates), len(delete_ids)
     except Exception:
         await conn.rollback()
         raise
@@ -103,48 +114,71 @@ async def batch_update_health_status(
 
 
 async def _recheck_table_items(table_name: str, label_fa: str) -> None:
-    """پینگ‌گیری و آپدیت یکپارچه برای یک جدول (پروکسی‌ها یا کانفیگ‌ها) به صورت ایزوله"""
+    """تست سلامت دوره‌ای ۴۵ دقیقه‌ای برای یک جدول (پروکسی‌ها یا کانفیگ‌ها) به صورت ایزوله"""
     try:
         items = await get_all_items_for_recheck(table_name)
         if not items:
             return
 
-        targets: list[tuple[int, str, int]] = []
         results: dict[int, ConfigCheckResult] = {}
 
-        for item in items:
-            hp = (
-                get_proxy_host_port(item["url"])
-                if table_name == "proxies"
-                else get_config_host_port(item["uri"], item["protocol"])
-            )
-            if hp:
-                targets.append((item["id"], hp[0], hp[1]))
-            else:
-                results[item["id"]] = {"ping_ms": None, "server_ip": None, "country_code": None}
+        if table_name == "configs":
+            xray_targets: list[tuple[int, str, str, str, int]] = []
+            for item in items:
+                hp = get_config_host_port(item["uri"], item["protocol"])
+                if hp:
+                    xray_targets.append(
+                        (item["id"], item["uri"], item["protocol"], hp[0], hp[1])
+                    )
+                else:
+                    results[item["id"]] = {
+                        "ping_ms": None,
+                        "server_ip": None,
+                        "country_code": None,
+                    }
 
-        if targets:
-            if table_name == "configs":
-                check_map = await batch_check_configs(
-                    targets=targets,
-                    calibrate_for_iran=True,
+            if xray_targets:
+                check_map = await batch_check_configs_xray(
+                    targets=xray_targets,
                     resolve_geo=True,
                 )
                 results.update(check_map)
-            else:
-                ping_map = await batch_tcp_ping(targets)
-                for item_id, ping in ping_map.items():
-                    results[item_id] = {"ping_ms": ping, "server_ip": None, "country_code": None}
+        else:
+            proxy_targets: list[tuple[int, str, int]] = []
+            for item in items:
+                hp = get_proxy_host_port(item["url"])
+                if hp:
+                    proxy_targets.append((item["id"], hp[0], hp[1]))
+                else:
+                    results[item["id"]] = {
+                        "ping_ms": None,
+                        "server_ip": None,
+                        "country_code": None,
+                    }
 
-        await batch_update_health_status(table_name, results)
-        logger.info(f"پینگ‌گیری ۲ ساعته {len(items)} {label_fa} با موفقیت انجام شد.")
+            if proxy_targets:
+                ping_map = await batch_tcp_ping(proxy_targets)
+                for item_id, ping in ping_map.items():
+                    results[item_id] = {
+                        "ping_ms": ping,
+                        "server_ip": None,
+                        "country_code": None,
+                    }
+
+        healthy_cnt, degraded_cnt, deleted_cnt = await batch_update_health_status(
+            table_name, results
+        )
+        logger.info(
+            f"تست سلامت ۴۵ دقیقه‌ای {len(items)} {label_fa} انجام شد | "
+            f"سالم: {healthy_cnt} | ناموفق موقت: {degraded_cnt} | حذف‌شده: {deleted_cnt}"
+        )
     except Exception as e:
-        logger.error(f"خطا در چرخه پینگ‌گیری {label_fa}: {e}", exc_info=True)
+        logger.error(f"خطا در چرخه تست سلامت {label_fa}: {e}", exc_info=True)
 
 
 async def recheck_all_proxies_and_configs() -> None:
-    """تست پینگ دوره‌ای هر ۲ ساعت یک‌بار"""
-    logger.info("شروع چرخه پینگ‌گیری ۲ ساعته پروکسی‌ها و کانفیگ‌ها...")
+    """تست سلامت دوره‌ای هر ۴۵ دقیقه یک‌بار"""
+    logger.info("شروع چرخه تست سلامت ۴۵ دقیقه‌ای پروکسی‌ها و کانفیگ‌ها...")
     await _recheck_table_items("proxies", "پروکسی")
     await _recheck_table_items("configs", "کانفیگ")
 
@@ -160,14 +194,14 @@ async def refresh_cloudflare_ips() -> None:
 
 
 async def cleanup_expired_records() -> None:
-    """حذف خودکار تمام داده‌های قدیمی‌تر از ۱۴ روز به وقت تهران"""
+    """حذف خودکار کدهای تخفیف قدیمی‌تر از ۷ روز به وقت تهران"""
     try:
         deleted_stats = await cleanup_expired_data()
         total_removed = sum(deleted_stats.values())
         if total_removed > 0:
-            logger.info(f"پاکسازی انقضای ۱۴ روزه انجام شد: {deleted_stats}")
+            logger.info(f"پاکسازی انقضای ۷ روزه کدهای تخفیف انجام شد: {deleted_stats}")
     except Exception as e:
-        logger.error(f"خطا در پاکسازی داده‌های منقضی‌شده: {e}", exc_info=True)
+        logger.error(f"خطا در پاکسازی کدهای تخفیف منقضی‌شده: {e}", exc_info=True)
 
 
 def setup_scheduler() -> AsyncIOScheduler:
@@ -181,19 +215,21 @@ def setup_scheduler() -> AsyncIOScheduler:
         },
     )
 
+    # ۱. تست سلامت پروکسی‌ها و کانفیگ‌ها (با Xray-core) هر ۴۵ دقیقه
     scheduler.add_job(
         recheck_all_proxies_and_configs,
-        trigger=IntervalTrigger(hours=PING_INTERVAL_HOURS, timezone=TEHRAN_TZ),
+        trigger=IntervalTrigger(minutes=PING_INTERVAL_MINUTES, timezone=TEHRAN_TZ),
         id="recheck_health_job",
-        name="پینگ‌گیری ۲ ساعته پروکسی‌ها و کانفیگ‌ها",
+        name="تست سلامت ۴۵ دقیقه‌ای پروکسی‌ها و کانفیگ‌ها",
         replace_existing=True,
     )
 
+    # ۲. به‌روزرسانی آی‌پی کلودفلر هر ۲ ساعت (با ۵ دقیقه اختلاف فاز)
     first_cf_run = now_tehran() + timedelta(minutes=5)
     scheduler.add_job(
         refresh_cloudflare_ips,
         trigger=IntervalTrigger(
-            hours=PING_INTERVAL_HOURS,
+            hours=CLOUDFLARE_INTERVAL_HOURS,
             start_date=first_cf_run,
             timezone=TEHRAN_TZ,
         ),
@@ -202,11 +238,12 @@ def setup_scheduler() -> AsyncIOScheduler:
         replace_existing=True,
     )
 
+    # ۳. بررسی انقضای ۷ روزه کدهای تخفیف هر ۱ ساعت
     scheduler.add_job(
         cleanup_expired_records,
         trigger=IntervalTrigger(hours=1, timezone=TEHRAN_TZ),
         id="cleanup_expired_job",
-        name="پاکسازی داده‌های منقضی‌شده ۱۴ روزه",
+        name="پاکسازی کدهای تخفیف منقضی‌شده",
         replace_existing=True,
     )
 

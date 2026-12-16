@@ -49,13 +49,17 @@ DB_PATH: Path = DATA_DIR / "bot.db"
 # ثابت‌های قرارداد پروژه
 TIMEZONE: str = "Asia/Tehran"
 REFERRAL_TARGET: int = 3          # تعداد دعوت لازم برای دریافت ۱ کانفیگ اضطراری
-DATA_EXPIRY_DAYS: int = 14        # انقضای ۱۴ روزه داده‌ها به وقت تهران
-PING_INTERVAL_HOURS: int = 2      # پینگ‌گیری دوره‌ای هر ۲ ساعت
-MAX_FAILED_PINGS: int = 3         # حذف پس از ۳ تست ناموفق متوالی (۶ ساعت)
+DATA_EXPIRY_DAYS: int = 7         # انقضای ۷ روزه فقط برای بخش کدهای تخفیف
+PING_INTERVAL_MINUTES: int = 45   # تست سلامت دوره‌ای کانفیگ‌ها و پروکسی‌ها هر ۴۵ دقیقه
+CLOUDFLARE_INTERVAL_HOURS: int = 2  # به‌روزرسانی آی‌پی‌های تمیز کلودفلر هر ۲ ساعت
+MAX_FAILED_PINGS: int = 3         # حذف پس از ۳ تست ناموفق متوالی
 PROXIES_PER_PAGE: int = 20        # ۲۰ پروکسی در هر صفحه (۱۰ چپ، ۱۰ راست)
 CONFIGS_PER_PAGE: int = 4         # ۴ کانفیگ در هر پیام
 
-# تنظیمات تخمین پینگ واقعی از مبدا ایران و تشخیص موقعیت سرور
-PING_CALIBRATION_ENABLED: bool = True
+# تنظیمات تست واقعی اتصال با Xray-core و تشخیص موقعیت سرور (GeoIP)
+XRAY_BIN_PATH: str = _get_env_str("XRAY_BIN_PATH", "/usr/local/bin/xray")
+XRAY_TEST_URL: str = "http://cp.cloudflare.com/generate_204"
+XRAY_TEST_TIMEOUT: float = 5.0
+XRAY_BATCH_SIZE: int = 25
 GEOIP_BATCH_URL: str = "http://ip-api.com/batch?fields=status,countryCode,query"
 
