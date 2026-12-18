@@ -18,7 +18,7 @@ from scraper.parser import (
     extract_configs,
     clean_discount_text,
 )
-from scraper.health_checker import batch_tcp_ping, batch_check_configs_xray
+from scraper.health_checker import batch_check_proxies, batch_check_configs_xray
 
 logger = logging.getLogger(__name__)
 
@@ -59,7 +59,16 @@ def _normalize_channel_id(identifier: str) -> tuple[Optional[int], Optional[str]
         if num > 0:
             num = int(f"-100{num}")
         return num, None
-    return None, clean.lstrip("@").lower()
+
+    # پاک‌سازی پیشوندهای احتمالی لینک تلگرام (مثل https://t.me/channel)
+    lower = clean.lower()
+    for prefix in ("https://t.me/", "http://t.me/", "t.me/", "https://telegram.me/", "telegram.me/"):
+        if lower.startswith(prefix):
+            clean = clean[len(prefix):]
+            break
+
+    clean = clean.split("/", 1)[0].lstrip("@").strip().lower()
+    return None, (clean or None)
 
 
 async def _match_source_channel_types(event: events.NewMessage.Event) -> list[str]:
@@ -75,12 +84,12 @@ async def _match_source_channel_types(event: events.NewMessage.Event) -> list[st
     for src in sources:
         src_num_id, src_username = _normalize_channel_id(src["channel_identifier"])
         if src_num_id is not None:
-            if chat_id == src_num_id:
+            if chat_id == src_num_id and src["channel_type"] not in matched_types:
                 matched_types.append(src["channel_type"])
         elif src_username is not None:
             cached_id = _username_to_id_cache.get(src_username)
             if cached_id is not None:
-                if chat_id == cached_id:
+                if chat_id == cached_id and src["channel_type"] not in matched_types:
                     matched_types.append(src["channel_type"])
             else:
                 need_username_lookup = True
@@ -103,19 +112,34 @@ async def _match_source_channel_types(event: events.NewMessage.Event) -> list[st
 
 
 def _extract_full_searchable_text(event: events.NewMessage.Event) -> str:
-    """ترکیب متن پیام با لینک‌های پنهان‌شده داخل Hyperlinkهای تلگرام"""
+    """ترکیب متن پیام با لینک‌های پنهان‌شده داخل Hyperlinkها و دکمه‌های شیشه‌ای (Inline Buttons)"""
     raw_text = event.raw_text or ""
-    hidden_urls: list[str] = []
+    extra_urls: list[str] = []
 
-    if event.message and event.message.entities:
-        for entity in event.message.entities:
-            if isinstance(entity, MessageEntityTextUrl) and entity.url:
-                hidden_urls.append(entity.url)
-            elif isinstance(entity, MessageEntityUrl):
-                pass
+    if event.message:
+        # ۱. استخراج لینک‌های پنهان داخل Hyperlinkهای متن
+        if event.message.entities:
+            for entity in event.message.entities:
+                if isinstance(entity, MessageEntityTextUrl) and entity.url:
+                    extra_urls.append(entity.url)
+                elif isinstance(entity, MessageEntityUrl):
+                    pass
 
-    if hidden_urls:
-        return f"{raw_text}\n" + "\n".join(hidden_urls)
+        # ۲. استخراج لینک‌های داخل دکمه‌های شیشه‌ای (Inline Keyboard)
+        markup = getattr(event.message, "reply_markup", None)
+        rows = getattr(markup, "rows", None) if markup else None
+        if rows:
+            for row in rows:
+                buttons = getattr(row, "buttons", None)
+                if not buttons:
+                    continue
+                for btn in buttons:
+                    btn_url = getattr(btn, "url", None)
+                    if btn_url:
+                        extra_urls.append(btn_url)
+
+    if extra_urls:
+        return f"{raw_text}\n" + "\n".join(extra_urls)
     return raw_text
 
 
@@ -124,17 +148,21 @@ async def _process_proxies(text: str) -> None:
     if not proxies:
         return
 
-    targets = [(idx, item["host"], item["port"]) for idx, item in enumerate(proxies)]
-    ping_results = await batch_tcp_ping(targets)
+    # تست واقعی سلامت MTProto / Fake-TLS
+    targets = [
+        (idx, item["host"], item["port"], item["secret"])
+        for idx, item in enumerate(proxies)
+    ]
+    check_results = await batch_check_proxies(targets)
 
     saved_count = 0
-    for idx, ping in ping_results.items():
+    for idx, ping in check_results.items():
         if ping is not None:
             await upsert_proxy(proxies[idx]["url"], ping)
             saved_count += 1
 
     if saved_count:
-        logger.info(f"تعداد {saved_count} پروکسی سالم ذخیره/آپدیت شد.")
+        logger.info(f"تعداد {saved_count} پروکسی سالم (تست MTProto) ذخیره/آپدیت شد.")
 
 
 async def _process_configs(text: str) -> None:
@@ -182,13 +210,14 @@ async def _process_discounts(text: str) -> None:
 def register_handlers(client: TelegramClient) -> None:
     """ثبت هندلر دریافت پیام‌های جدید روی کلاینت Telethon"""
 
-    @client.on(events.NewMessage(incoming=True))
+    @client.on(events.NewMessage())
     async def on_new_channel_message(event: events.NewMessage.Event) -> None:
         if event.is_private:
             return
 
         raw_text = event.raw_text or ""
-        if not raw_text.strip():
+        has_markup = bool(event.message and getattr(event.message, "reply_markup", None))
+        if not raw_text.strip() and not has_markup:
             return
 
         try:
@@ -203,11 +232,14 @@ def register_handlers(client: TelegramClient) -> None:
                 tasks.append(_process_proxies(full_text))
             if "config" in matched_types:
                 tasks.append(_process_configs(full_text))
-            if "discount" in matched_types:
+            if "discount" in matched_types and raw_text.strip():
                 tasks.append(_process_discounts(raw_text))
 
             if tasks:
-                await asyncio.gather(*tasks)
+                results = await asyncio.gather(*tasks, return_exceptions=True)
+                for res in results:
+                    if isinstance(res, Exception):
+                        logger.error(f"خطا در یکی از تسک‌های پردازش کانال {event.chat_id}: {res}", exc_info=res)
         except Exception as e:
             logger.error(f"خطا در پردازش پیام کانال {event.chat_id}: {e}", exc_info=True)
 

@@ -1,11 +1,13 @@
+import html
 import logging
+from typing import Optional
 from aiogram import Router, F
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.fsm.context import FSMContext
 from aiogram.types import Message, CallbackQuery
 
-from config import PROXIES_PER_PAGE
-from database.repositories import get_active_proxies
+from config import PROXIES_PER_PAGE, PING_INTERVAL_MINUTES
+from database.repositories import get_active_proxies, get_latest_proxy_check_time
 from bot.keyboards.user_kb import get_proxies_inline_keyboard
 
 logger = logging.getLogger(__name__)
@@ -24,21 +26,45 @@ def _filter_valid_proxy_items(proxies: list[dict]) -> list[dict]:
     return valid_items
 
 
-def _build_proxy_message_text(total_count: int, page: int) -> str:
+def _format_check_time(ts_str: Optional[str]) -> str:
+    """استخراج ساعت و دقیقه خوانا (HH:MM) از زمان آخرین تست سلامت"""
+    if not ts_str or not ts_str.strip():
+        return ""
+    clean = ts_str.strip()
+    parts = clean.split(" ")
+    if len(parts) >= 2 and len(parts[1]) >= 5:
+        return parts[1][:5]
+    return clean[:16]
+
+
+def _build_proxy_message_text(
+    total_count: int,
+    page: int,
+    last_check_time: Optional[str] = None,
+) -> str:
     start_idx = page * PROXIES_PER_PAGE + 1
     end_idx = min((page + 1) * PROXIES_PER_PAGE, total_count)
+
+    time_display = _format_check_time(last_check_time)
+    time_line = (
+        f"🕒 آخرین تست سلامت: <b>{html.escape(time_display)}</b> (به وقت تهران)\n"
+        if time_display
+        else ""
+    )
+
     return (
-        "🛡 <b>پروکسی‌های پرسرعت و فعال تلگرام</b>\n\n"
-        "✅ تمامی پروکسی‌ها تست پینگ شده‌اند و به ترتیب <b>کمترین پینگ (سریع‌ترین اتصال)</b> چیده شده‌اند.\n"
-        f"📊 تعداد کل پروکسی‌های فعال: <b>{total_count}</b> عدد\n"
-        f"📌 در حال نمایش: <b>{start_idx} تا {end_idx}</b>\n\n"
+        "🛡 <b>پروکسی‌های فعال و تست‌شده تلگرام</b>\n\n"
+        f"✅ تمامی پروکسی‌ها هر <b>{PING_INTERVAL_MINUTES} دقیقه</b> یک‌بار تست سلامت می‌شوند و پروکسی‌های غیرفعال به‌صورت خودکار حذف می‌گردند.\n"
+        f"{time_line}"
+        f"📊 تعداد کل پروکسی‌های فعال: <b>{total_count}</b> عدد | "
+        f"نمایش: <b>{start_idx} تا {end_idx}</b>\n\n"
         "👇 برای اتصال فوری، روی هر دکمه کلیک کنید:"
     )
 
 
 @router.message(F.text == "🛡 دریافت پروکسی")
 async def show_proxies_first_page(message: Message, state: FSMContext) -> None:
-    """نمایش صفحه اول (۲۰ پروکسی سریع‌تر) هنگام انتخاب دکمه دریافت پروکسی"""
+    """نمایش صفحه اول (۲۰ پروکسی فعال) هنگام انتخاب دکمه دریافت پروکسی"""
     if message.chat.type != "private":
         return
 
@@ -58,7 +84,12 @@ async def show_proxies_first_page(message: Message, state: FSMContext) -> None:
         )
         return
 
-    text = _build_proxy_message_text(total_count=total_count, page=0)
+    last_check = await get_latest_proxy_check_time()
+    text = _build_proxy_message_text(
+        total_count=total_count,
+        page=0,
+        last_check_time=last_check,
+    )
     kb = get_proxies_inline_keyboard(
         proxies=proxies,
         page=0,
@@ -89,7 +120,7 @@ async def paginate_proxies(callback: CallbackQuery) -> None:
         await callback.answer("پروکسی فعالی یافت نشد.", show_alert=True)
         return
 
-    # اگر در فاصله کلیک کاربر برخی پروکسی‌ها منقضی شده باشند و شماره صفحه از محدوده خارج شود
+    # اگر در فاصله کلیک کاربر برخی پروکسی‌ها حذف شده باشند و شماره صفحه از محدوده خارج شود
     if not raw_proxies and page > 0:
         page = max(0, (total_count - 1) // PROXIES_PER_PAGE)
         raw_proxies, total_count = await get_active_proxies(
@@ -102,7 +133,12 @@ async def paginate_proxies(callback: CallbackQuery) -> None:
         await callback.answer("در این صفحه پروکسی معتبری یافت نشد.", show_alert=True)
         return
 
-    text = _build_proxy_message_text(total_count=total_count, page=page)
+    last_check = await get_latest_proxy_check_time()
+    text = _build_proxy_message_text(
+        total_count=total_count,
+        page=page,
+        last_check_time=last_check,
+    )
     kb = get_proxies_inline_keyboard(
         proxies=proxies,
         page=page,

@@ -16,10 +16,10 @@ from database.repositories import (
     get_all_items_for_recheck,
     cleanup_expired_data,
 )
-from scraper.parser import get_proxy_host_port, get_config_host_port
+from scraper.parser import get_proxy_details, get_config_host_port
 from scraper.health_checker import (
     ConfigCheckResult,
-    batch_tcp_ping,
+    batch_check_proxies,
     batch_check_configs_xray,
 )
 from scraper.cloudflare_fetcher import update_all_clean_ips
@@ -41,6 +41,7 @@ async def batch_update_health_status(
     if not results:
         return 0, 0, 0
 
+    max_fails = max(1, int(MAX_FAILED_PINGS))
     conn = await get_connection()
     now = now_tehran_str()
     try:
@@ -67,8 +68,8 @@ async def batch_update_health_status(
                 else:
                     healthy_proxies.append((ping_ms, now, item_id))
             else:
-                new_fails = existing_fails[item_id] + 1
-                if new_fails >= MAX_FAILED_PINGS:
+                new_fails = (existing_fails[item_id] or 0) + 1
+                if new_fails >= max_fails:
                     delete_ids.append((item_id,))
                 else:
                     degraded_updates.append((new_fails, now, item_id))
@@ -107,7 +108,10 @@ async def batch_update_health_status(
         healthy_count = len(healthy_configs) if table == "configs" else len(healthy_proxies)
         return healthy_count, len(degraded_updates), len(delete_ids)
     except Exception:
-        await conn.rollback()
+        try:
+            await conn.rollback()
+        except Exception:
+            pass
         raise
     finally:
         await conn.close()
@@ -144,11 +148,11 @@ async def _recheck_table_items(table_name: str, label_fa: str) -> None:
                 )
                 results.update(check_map)
         else:
-            proxy_targets: list[tuple[int, str, int]] = []
+            proxy_targets: list[tuple[int, str, int, str]] = []
             for item in items:
-                hp = get_proxy_host_port(item["url"])
-                if hp:
-                    proxy_targets.append((item["id"], hp[0], hp[1]))
+                details = get_proxy_details(item["url"])
+                if details:
+                    proxy_targets.append((item["id"], details[0], details[1], details[2]))
                 else:
                     results[item["id"]] = {
                         "ping_ms": None,
@@ -157,7 +161,7 @@ async def _recheck_table_items(table_name: str, label_fa: str) -> None:
                     }
 
             if proxy_targets:
-                ping_map = await batch_tcp_ping(proxy_targets)
+                ping_map = await batch_check_proxies(proxy_targets)
                 for item_id, ping in ping_map.items():
                     results[item_id] = {
                         "ping_ms": ping,
@@ -206,6 +210,9 @@ async def cleanup_expired_records() -> None:
 
 def setup_scheduler() -> AsyncIOScheduler:
     """پیکربندی و راه‌اندازی زمان‌بند به وقت تهران با جلوگیری از تداخل منابع"""
+    ping_interval = max(1, int(PING_INTERVAL_MINUTES))
+    cf_interval = max(1, int(CLOUDFLARE_INTERVAL_HOURS))
+
     scheduler = AsyncIOScheduler(
         timezone=TEHRAN_TZ,
         job_defaults={
@@ -215,10 +222,10 @@ def setup_scheduler() -> AsyncIOScheduler:
         },
     )
 
-    # ۱. تست سلامت پروکسی‌ها و کانفیگ‌ها (با Xray-core) هر ۴۵ دقیقه
+    # ۱. تست سلامت پروکسی‌ها (MTProto) و کانفیگ‌ها (Xray-core) هر ۴۵ دقیقه
     scheduler.add_job(
         recheck_all_proxies_and_configs,
-        trigger=IntervalTrigger(minutes=PING_INTERVAL_MINUTES, timezone=TEHRAN_TZ),
+        trigger=IntervalTrigger(minutes=ping_interval, timezone=TEHRAN_TZ),
         id="recheck_health_job",
         name="تست سلامت ۴۵ دقیقه‌ای پروکسی‌ها و کانفیگ‌ها",
         replace_existing=True,
@@ -229,7 +236,7 @@ def setup_scheduler() -> AsyncIOScheduler:
     scheduler.add_job(
         refresh_cloudflare_ips,
         trigger=IntervalTrigger(
-            hours=CLOUDFLARE_INTERVAL_HOURS,
+            hours=cf_interval,
             start_date=first_cf_run,
             timezone=TEHRAN_TZ,
         ),

@@ -11,6 +11,9 @@ _VALID_XRAY_NETWORKS = {"tcp", "raw", "ws", "grpc", "httpupgrade", "xhttp", "spl
 _VALID_VMESS_SCY = {"auto", "aes-128-gcm", "chacha20-poly1305", "none", "zero"}
 _HEX_PATTERN = re.compile(r"^[0-9a-fA-F]*$")
 
+# جدول تبدیل اعداد فارسی و عربی به انگلیسی برای پورت و IP
+_PERSIAN_ARABIC_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
+
 # الگوهای دقیق با جلوگیری از چسبیدن دو لینک به هم یا جذب کاراکترهای مارک‌داون (`)
 PROXY_PATTERN = re.compile(
     r"(?:https?://t\.me/proxy|tg://proxy)\?[^\s\"'<>()`]+?(?=(?:\s|$|`+|https?://t\.me/proxy|tg://proxy))",
@@ -24,6 +27,21 @@ VMESS_PATTERN = re.compile(
     r"vmess://[A-Za-z0-9+/=_-]+",
     re.IGNORECASE
 )
+
+# الگوهای استخراج پروکسی از متن‌های ساختاریافته (سرور / پورت / سکرت)
+_STRUCT_SERVER_RE = re.compile(
+    r"(?:server|host|ip|address|سرور|آی[\s\u200c]*پی|آدرس)\s*[:=：\-»›]\s*[`\"']?([A-Za-z0-9.\-:\[\]]+)[`\"']?",
+    re.IGNORECASE
+)
+_STRUCT_PORT_RE = re.compile(
+    r"(?:port|پورت)\s*[:=：\-»›]\s*[`\"']?([0-9۰-۹٠-٩]{1,5})[`\"']?",
+    re.IGNORECASE
+)
+_STRUCT_SECRET_RE = re.compile(
+    r"(?:secret|pass(?:word)?|key|سکرت|رمز(?:\s*عبور)?|کلید)\s*[:=：\-»›]\s*[`\"']?([A-Za-z0-9+/=_-]{16,})[`\"']?",
+    re.IGNORECASE
+)
+_VALID_HOST_RE = re.compile(r"^[A-Za-z0-9.\-:\[\]]+$")
 
 # الگوهای پاک‌سازی تبلیغات و شناسه‌های کانال منبع
 USERNAME_PATTERN = re.compile(r"@[A-Za-z0-9_]{3,}")
@@ -40,25 +58,115 @@ def _lower_query_params(query: str) -> dict[str, list[str]]:
     return {k.lower(): v for k, v in raw.items()}
 
 
-def get_proxy_host_port(proxy_url: str) -> Optional[tuple[str, int]]:
-    """استخراج host و port از لینک پروکسی"""
+def _clean_proxy_secret(raw_secret: str) -> Optional[str]:
+    """
+    پاک‌سازی ایمن سکرت پروکسی:
+    - بازگرداندن '+' در سکرت‌های Base64 که توسط parse_qs به فاصله تبدیل شده است
+    - بررسی حداقل طول معتبر
+    """
+    sec = raw_secret.strip().replace(" ", "+")
+    if len(sec) < 16 or any(ch.isspace() for ch in sec):
+        return None
+    return sec
+
+
+def _is_valid_proxy_host(candidate: str) -> bool:
+    """اعتبارسنجی آدرس سرور پروکسی (دامنه، IPv4 یا IPv6) و رد کردن پروتکل‌هایی مثل https:"""
+    clean = candidate.strip().rstrip(".,;:!?").lower()
+    if not clean or clean.startswith(("http:", "https:", "tg:")):
+        return False
+    if not _VALID_HOST_RE.match(clean):
+        return False
+    if "." in clean:
+        return not clean.startswith(".") and not clean.endswith(".")
+    # IPv6 حداقل دو علامت ':' دارد
+    return clean.count(":") >= 2
+
+
+def get_proxy_details(proxy_url: str) -> Optional[tuple[str, int, str]]:
+    """استخراج host، port و secret از لینک پروکسی (برای تست واقعی MTProto / Fake-TLS)"""
     try:
         parsed = urlparse(proxy_url)
         params = _lower_query_params(parsed.query)
         server = params.get("server", [None])[0]
-        port_str = params.get("port", [None])[0]
-        if server and port_str and port_str.isdigit():
-            port = int(port_str)
-            if 1 <= port <= 65535:
-                return server.strip(), port
+        port_raw = params.get("port", [None])[0]
+        secret_raw = params.get("secret", [None])[0]
+        if not (server and port_raw and secret_raw):
+            return None
+
+        port_str = port_raw.translate(_PERSIAN_ARABIC_DIGITS).strip()
+        secret_clean = _clean_proxy_secret(secret_raw)
+        if not (port_str.isdigit() and secret_clean):
+            return None
+
+        port = int(port_str)
+        server_clean = server.strip().lower()
+        if (1 <= port <= 65535) and _is_valid_proxy_host(server_clean):
+            return server_clean, port, secret_clean
     except Exception:
         return None
     return None
 
 
+def get_proxy_host_port(proxy_url: str) -> Optional[tuple[str, int]]:
+    """استخراج host و port از لینک پروکسی"""
+    details = get_proxy_details(proxy_url)
+    if details:
+        return details[0], details[1]
+    return None
+
+
+def _extract_structured_proxies(text: str) -> list[tuple[str, int, str]]:
+    """
+    استخراج پروکسی‌هایی که به صورت متنی (سرور / پورت / سکرت) در پست کانال‌ها نوشته شده‌اند.
+    پشتیبانی از چندین بلوک پروکسی در یک پیام و اعداد فارسی/عربی.
+    """
+    found: list[tuple[str, int, str]] = []
+    cur_server: Optional[str] = None
+    cur_port: Optional[int] = None
+    cur_secret: Optional[str] = None
+
+    for line in text.splitlines():
+        s_match = _STRUCT_SERVER_RE.search(line)
+        p_match = _STRUCT_PORT_RE.search(line)
+        sec_match = _STRUCT_SECRET_RE.search(line)
+
+        if s_match:
+            candidate = s_match.group(1).strip().rstrip(".,;:!?").lower()
+            if _is_valid_proxy_host(candidate):
+                # اگر بلوک جدیدی شروع شد، مقادیر ناقص قبلی را ریست می‌کنیم
+                if cur_server is not None and not (cur_port and cur_secret):
+                    cur_port = None
+                    cur_secret = None
+                cur_server = candidate
+
+        if p_match:
+            port_str = p_match.group(1).translate(_PERSIAN_ARABIC_DIGITS)
+            if port_str.isdigit():
+                port_val = int(port_str)
+                if 1 <= port_val <= 65535:
+                    cur_port = port_val
+
+        if sec_match:
+            sec_clean = _clean_proxy_secret(sec_match.group(1).rstrip(".,;:!?"))
+            if sec_clean:
+                cur_secret = sec_clean
+
+        if cur_server and cur_port and cur_secret:
+            found.append((cur_server, cur_port, cur_secret))
+            cur_server = None
+            cur_port = None
+            cur_secret = None
+
+    return found
+
+
 def extract_proxies(text: str) -> list[dict]:
     """
-    استخراج پروکسی‌های MTProto بدون تغییر دادن انکودینگ secret (جلوگیری از خطای Invalid Secret در تلگرام).
+    استخراج پروکسی‌های MTProto از هر دو حالت:
+    1) لینک‌های مستقیم، هایپرلینک‌ها و دکمه‌های شیشه‌ای (https://t.me/proxy و tg://proxy)
+    2) متن‌های ساختاریافته (سرور + پورت + سکرت)
+    بدون تغییر دادن انکودینگ secret (جلوگیری از خطای Invalid Secret در تلگرام).
     """
     if not text:
         return []
@@ -66,24 +174,14 @@ def extract_proxies(text: str) -> list[dict]:
     results = []
     seen_urls = set()
 
+    # ۱. استخراج از لینک‌های مستقیم، هایپرلینک‌ها و دکمه‌های شیشه‌ای
     for match in PROXY_PATTERN.findall(text):
         raw_url = match.rstrip(".,;:!?`")
-        parsed = urlparse(raw_url)
-        params = _lower_query_params(parsed.query)
-
-        server = params.get("server", [None])[0]
-        port_str = params.get("port", [None])[0]
-        secret = params.get("secret", [None])[0]
-
-        if not (server and port_str and secret and port_str.isdigit()):
+        details = get_proxy_details(raw_url)
+        if not details:
             continue
 
-        port = int(port_str)
-        if not (1 <= port <= 65535):
-            continue
-
-        server_clean = server.strip()
-        secret_clean = secret.strip()
+        server_clean, port, secret_clean = details
         standard_url = f"https://t.me/proxy?server={server_clean}&port={port}&secret={secret_clean}"
 
         if standard_url not in seen_urls:
@@ -92,6 +190,19 @@ def extract_proxies(text: str) -> list[dict]:
                 "url": standard_url,
                 "host": server_clean,
                 "port": port,
+                "secret": secret_clean,
+            })
+
+    # ۲. استخراج از متن‌های ساختاریافته (سرور / پورت / سکرت)
+    for server_clean, port, secret_clean in _extract_structured_proxies(text):
+        standard_url = f"https://t.me/proxy?server={server_clean}&port={port}&secret={secret_clean}"
+        if standard_url not in seen_urls:
+            seen_urls.add(standard_url)
+            results.append({
+                "url": standard_url,
+                "host": server_clean,
+                "port": port,
+                "secret": secret_clean,
             })
 
     return results

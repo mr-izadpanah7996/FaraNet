@@ -272,7 +272,7 @@ async def get_sponsor_channels() -> list[dict]:
         await conn.close()
 
 
-# ==================== ۳. بخش پروکسی‌ها و کانفیگ‌ها (مرتب بر اساس پینگ) ====================
+# ==================== ۳. بخش پروکسی‌ها و کانفیگ‌ها ====================
 
 async def upsert_proxy(url: str, ping_ms: int) -> None:
     conn = await get_connection()
@@ -296,7 +296,7 @@ async def upsert_proxy(url: str, ping_ms: int) -> None:
 
 
 async def get_active_proxies(offset: int = 0, limit: int = 20) -> tuple[list[dict], int]:
-    """دریافت پروکسی‌های فعال مرتب‌شده از پایین‌ترین به بالاترین پینگ"""
+    """دریافت پروکسی‌های فعال مرتب‌شده بر اساس بهترین زمان پاسخ‌دهی"""
     conn = await get_connection()
     try:
         count_cur = await conn.execute("SELECT COUNT(*) as cnt FROM proxies WHERE is_active = 1")
@@ -307,6 +307,19 @@ async def get_active_proxies(offset: int = 0, limit: int = 20) -> tuple[list[dic
             (limit, offset)
         )
         return [dict(r) for r in await cur.fetchall()], total
+    finally:
+        await conn.close()
+
+
+async def get_latest_proxy_check_time() -> Optional[str]:
+    """دریافت زمان آخرین تست سلامت ثبت‌شده برای پروکسی‌های فعال"""
+    conn = await get_connection()
+    try:
+        cur = await conn.execute(
+            "SELECT MAX(last_checked_at) as latest FROM proxies WHERE is_active = 1"
+        )
+        row = await cur.fetchone()
+        return row["latest"] if (row and row["latest"]) else None
     finally:
         await conn.close()
 
@@ -415,7 +428,7 @@ async def update_health_status(table: str, item_id: int, ping_ms: Optional[int])
             cur = await conn.execute(f"SELECT failed_checks FROM {table} WHERE id = ?", (item_id,))
             row = await cur.fetchone()
             if row:
-                new_fails = row["failed_checks"] + 1
+                new_fails = (row["failed_checks"] or 0) + 1
                 if new_fails >= MAX_FAILED_PINGS:
                     await conn.execute(f"DELETE FROM {table} WHERE id = ?", (item_id,))
                 else:

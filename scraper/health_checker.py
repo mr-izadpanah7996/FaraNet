@@ -1,9 +1,11 @@
 import asyncio
+import base64
 import ipaddress
 import json
 import logging
 import os
 import socket
+import ssl
 import tempfile
 import time
 from typing import Optional, TypedDict
@@ -20,9 +22,9 @@ from scraper.parser import build_xray_outbound
 
 logger = logging.getLogger(__name__)
 
-# حداکثر زمان انتظار برای برقراری اتصال TCP (بر حسب ثانیه)
+# حداکثر زمان انتظار برای برقراری اتصال TCP / MTProto (بر حسب ثانیه)
 DEFAULT_TCP_TIMEOUT = 4.0
-# تعداد اتصالات هم‌زمان کنترل‌شده سراسری برای تست TCP پروکسی‌ها
+# تعداد اتصالات هم‌زمان کنترل‌شده سراسری برای تست پروکسی‌ها و کلودفلر
 MAX_CONCURRENT_PINGS = 40
 # حداکثر تعداد پروسس‌های هم‌زمان Xray برای جلوگیری از فشار CPU در پیام‌های شلوغ
 MAX_CONCURRENT_XRAY_BATCHES = 2
@@ -30,6 +32,11 @@ MAX_CONCURRENT_XRAY_BATCHES = 2
 DNS_CACHE_TTL = 300
 # مدت اعتبار کش GeoIP در حافظه (۲۴ ساعت برای جلوگیری از محدودیت نرخ ip-api)
 GEOIP_CACHE_TTL = 86400
+
+# کانتکست SSL سبک و مشترک در سطح ماژول برای تست Fake-TLS (بدون بارگذاری مکرر گواهی‌ها از دیسک)
+_INSECURE_SSL_CTX = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+_INSECURE_SSL_CTX.check_hostname = False
+_INSECURE_SSL_CTX.verify_mode = ssl.CERT_NONE
 
 
 class ConfigCheckResult(TypedDict):
@@ -239,7 +246,7 @@ async def resolve_countries_batch(ips: list[str]) -> dict[str, str]:
     return results
 
 
-# ==================== ۱. تست TCP برای پروکسی‌ها و کلودفلر ====================
+# ==================== ۱. تست TCP برای آی‌پی‌های کلودفلر ====================
 
 async def tcp_ping_with_ip(
     host: str,
@@ -271,7 +278,7 @@ async def tcp_ping_with_ip(
         if writer is not None:
             try:
                 writer.close()
-                await asyncio.wait_for(writer.wait_closed(), timeout=1.0)
+                await asyncio.wait_for(writer.wait_closed(), timeout=0.3)
             except Exception:
                 pass
 
@@ -286,7 +293,7 @@ async def batch_tcp_ping(
     targets: list[tuple[int, str, int]],
     timeout: float = DEFAULT_TCP_TIMEOUT,
 ) -> dict[int, Optional[int]]:
-    """تست پینگ موازی TCP برای پروکسی‌ها و آی‌پی‌های کلودفلر"""
+    """تست پینگ موازی TCP برای آی‌پی‌های کلودفلر"""
     now = time.monotonic()
     expired_keys = [k for k, (_, exp) in _dns_cache.items() if exp <= now]
     for k in expired_keys:
@@ -307,7 +314,166 @@ async def batch_tcp_ping(
     return results
 
 
-# ==================== ۲. تست واقعی اتصال (Real Delay) با Xray-core ====================
+# ==================== ۲. تست واقعی پروکسی‌های MTProto / Fake-TLS ====================
+
+def _parse_mtproto_secret(secret: str) -> Optional[tuple[str, Optional[str]]]:
+    """
+    اعتبارسنجی و تشخیص نوع سکرت MTProto (هر دو فرمت Hex و Base64).
+    خروجی: (نوع سکرت: 'tls' | 'dd' | 'std', دامنه SNI در صورت Fake-TLS)
+    """
+    clean = (secret or "").strip()
+    if len(clean) < 16:
+        return None
+
+    raw_bytes: Optional[bytes] = None
+    # تلاش ۱: دیکد به عنوان Hex
+    if len(clean) >= 32 and len(clean) % 2 == 0:
+        try:
+            raw_bytes = bytes.fromhex(clean)
+        except ValueError:
+            raw_bytes = None
+
+    # تلاش ۲: دیکد به عنوان Base64 استاندارد یا URL-safe
+    if raw_bytes is None:
+        try:
+            b64_std = clean.replace("-", "+").replace("_", "/")
+            padding = len(b64_std) % 4
+            if padding:
+                b64_std += "=" * (4 - padding)
+            raw_bytes = base64.b64decode(b64_std, validate=True)
+        except Exception:
+            return None
+
+    if not raw_bytes or len(raw_bytes) < 16:
+        return None
+
+    # سکرت Fake-TLS: با بایت 0xee شروع می‌شود (1 بایت پیشوند + 16 بایت کلید + دامنه SNI)
+    if raw_bytes[0] == 0xEE and len(raw_bytes) > 17:
+        sni = raw_bytes[17:].decode("ascii", errors="ignore").strip(" \t\r\n\x00")
+        if sni and "." in sni and not any(ch.isspace() for ch in sni):
+            return "tls", sni
+        return None
+
+    # سکرت DD (Random Padding): با بایت 0xdd شروع می‌شود (17 بایت)
+    if raw_bytes[0] == 0xDD and len(raw_bytes) == 17:
+        return "dd", None
+
+    # سکرت استاندارد (16 بایت)
+    if len(raw_bytes) == 16:
+        return "std", None
+
+    return None
+
+
+async def check_mtproto_proxy(
+    host: str,
+    port: int,
+    secret: str,
+    timeout: float = DEFAULT_TCP_TIMEOUT,
+) -> Optional[int]:
+    """
+    تست واقعی سلامت پروکسی MTProto:
+    - اعتبارسنجی ساختار سکرت
+    - برای پروکسی‌های Fake-TLS (ee...): انجام TLS Handshake واقعی با دامنه SNI داخل سکرت
+    - برای پروکسی‌های استاندارد/DD: بررسی پایداری اتصال و رد سرویس‌های غیرپروکسی (SSH/HTTP/SMTP)
+    خروجی: زمان پاسخ‌دهی به میلی‌ثانیه (برای مرتب‌سازی داخلی) یا None در صورت خرابی.
+    """
+    if not host or not (1 <= port <= 65535):
+        return None
+
+    parsed_secret = _parse_mtproto_secret(secret)
+    if not parsed_secret:
+        return None
+
+    secret_type, sni_domain = parsed_secret
+    clean_host = host.strip()
+    if _is_blocked_host(clean_host):
+        return None
+
+    target_ip = await _resolve_host(clean_host)
+    if not target_ip:
+        return None
+
+    writer = None
+    start_time = time.perf_counter()
+
+    try:
+        if secret_type == "tls" and sni_domain:
+            _, writer = await asyncio.wait_for(
+                asyncio.open_connection(
+                    host=target_ip,
+                    port=port,
+                    ssl=_INSECURE_SSL_CTX,
+                    server_hostname=sni_domain,
+                ),
+                timeout=timeout,
+            )
+            elapsed_ms = int((time.perf_counter() - start_time) * 1000)
+            return max(1, elapsed_ms)
+
+        # تست برای پروکسی‌های استاندارد و DD (بدون ارسال بایت تصادفی برای جلوگیری از قطع اتصال سرورهای سخت‌گیر)
+        reader, writer = await asyncio.wait_for(
+            asyncio.open_connection(host=target_ip, port=port),
+            timeout=timeout,
+        )
+        elapsed_ms = int((time.perf_counter() - start_time) * 1000)
+
+        try:
+            banner = await asyncio.wait_for(reader.read(16), timeout=0.15)
+            # پروکسی MTProto قبل از دریافت هدر کلاینت، بنر نمی‌فرستد و اتصال را هم نمی‌بندد
+            if banner == b"" or banner.startswith((b"HTTP/", b"SSH-", b"220 ")):
+                return None
+        except asyncio.TimeoutError:
+            pass
+
+        return max(1, elapsed_ms)
+    except Exception:
+        return None
+    finally:
+        if writer is not None:
+            try:
+                writer.close()
+                await asyncio.wait_for(writer.wait_closed(), timeout=0.3)
+            except Exception:
+                pass
+
+
+async def batch_check_proxies(
+    targets: list[tuple[int, str, int, str]],
+    timeout: float = DEFAULT_TCP_TIMEOUT,
+) -> dict[int, Optional[int]]:
+    """
+    تست سلامت موازی پروکسی‌های MTProto / Fake-TLS.
+    ورودی targets: لیستی از (item_id, host, port, secret)
+    """
+    now = time.monotonic()
+    expired_keys = [k for k, (_, exp) in _dns_cache.items() if exp <= now]
+    for k in expired_keys:
+        _dns_cache.pop(k, None)
+
+    ping_sem, _, _, _ = _ensure_sync_primitives()
+    results: dict[int, Optional[int]] = {}
+
+    async def _worker(item_id: int, host: str, port: int, secret: str) -> None:
+        async with ping_sem:
+            results[item_id] = await check_mtproto_proxy(
+                host=host,
+                port=port,
+                secret=secret,
+                timeout=timeout,
+            )
+
+    tasks = [
+        _worker(item_id, host, port, secret)
+        for item_id, host, port, secret in targets
+    ]
+    if tasks:
+        await asyncio.gather(*tasks)
+
+    return results
+
+
+# ==================== ۳. تست واقعی اتصال کانفیگ‌ها (Real Delay) با Xray-core ====================
 
 def _allocate_free_ports(count: int) -> list[int]:
     """یافتن تعدادی پورت آزاد روی 127.0.0.1 برای اینباندهای موقت Xray"""
@@ -406,7 +572,6 @@ async def _run_xray_batch(
     started_ok = False
 
     try:
-        # قفل کوتاه برای جلوگیری از تداخل پورت‌های لوکال بین دو دسته هم‌زمان
         async with startup_lock:
             ports = _allocate_free_ports(len(batch_entries))
             inbounds: list[dict] = []
@@ -501,7 +666,6 @@ async def _run_xray_batch(
             except Exception:
                 pass
 
-    # اگر دسته چندتایی به خاطر یک کانفیگ معیوب بالا نیامد، به دو نیم تقسیم و دوباره تست می‌شود
     if not started_ok and len(batch_entries) > 1:
         mid = len(batch_entries) // 2
         left_res = await _run_xray_batch(batch_entries[:mid], timeout=timeout)

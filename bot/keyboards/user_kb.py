@@ -84,14 +84,15 @@ def get_proxies_inline_keyboard(
     per_page: int = 20,
 ) -> InlineKeyboardMarkup:
     """
-    چیدمان ۲۰ پروکسی در ۲ ستون (۱۰ دکمه چپ، ۱۰ دکمه راست) مرتب‌شده بر اساس کمترین پینگ
+    چیدمان ۲۰ پروکسی در ۲ ستون (۱۰ دکمه چپ، ۱۰ دکمه راست) با عنوان یکدست «اتصال به پروکسی»
     همراه با نشانگر صفحه و دکمه‌های صفحه قبل و بعد.
     """
     builder = InlineKeyboardBuilder()
+    safe_per_page = max(1, per_page)
 
     proxy_buttons = [
         InlineKeyboardButton(
-            text=f"⚡ {p['ping_ms']}ms",
+            text="اتصال به پروکسی",
             url=_normalize_telegram_url(p["url"]),
         )
         for p in proxies
@@ -101,7 +102,7 @@ def get_proxies_inline_keyboard(
     for i in range(0, len(proxy_buttons), 2):
         builder.row(*proxy_buttons[i : i + 2])
 
-    total_pages = max(1, math.ceil(total_count / per_page))
+    total_pages = max(1, math.ceil(total_count / safe_per_page))
     nav_buttons: list[InlineKeyboardButton] = []
 
     if page > 0:
@@ -112,7 +113,7 @@ def get_proxies_inline_keyboard(
         nav_buttons.append(
             InlineKeyboardButton(text=f"📄 {page + 1} / {total_pages}", callback_data="noop")
         )
-    if (page + 1) * per_page < total_count:
+    if (page + 1) * safe_per_page < total_count:
         nav_buttons.append(
             InlineKeyboardButton(text="صفحه بعد ➡️", callback_data=f"proxies_page:{page + 1}")
         )
@@ -131,7 +132,8 @@ def get_pagination_keyboard(
 ) -> InlineKeyboardMarkup:
     """دکمه‌های ناوبری صفحه قبل و بعد همراه با شماره‌گذار صفحه برای کانفیگ‌ها و کدهای تخفیف"""
     builder = InlineKeyboardBuilder()
-    total_pages = max(1, math.ceil(total_count / per_page))
+    safe_per_page = max(1, per_page)
+    total_pages = max(1, math.ceil(total_count / safe_per_page))
     nav_buttons: list[InlineKeyboardButton] = []
 
     if page > 0:
@@ -142,7 +144,7 @@ def get_pagination_keyboard(
         nav_buttons.append(
             InlineKeyboardButton(text=f"📄 {page + 1} / {total_pages}", callback_data="noop")
         )
-    if (page + 1) * per_page < total_count:
+    if (page + 1) * safe_per_page < total_count:
         nav_buttons.append(
             InlineKeyboardButton(text="صفحه بعد ➡️", callback_data=f"{prefix}:{page + 1}")
         )
