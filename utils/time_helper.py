@@ -1,6 +1,6 @@
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
-from config import TIMEZONE, DATA_EXPIRY_DAYS
+from config import TIMEZONE, DATA_EXPIRY_DAYS, CONFIG_EXPIRY_DAYS
 
 # بارگذاری ایمن منطقه زمانی تهران (با پشتیبان +03:30 در صورت نبود tzdata)
 try:
@@ -8,9 +8,11 @@ try:
 except ZoneInfoNotFoundError:
     TEHRAN_TZ = timezone(timedelta(hours=3, minutes=30), name="Asia/Tehran")
 
+
 def now_tehran() -> datetime:
     """برگرداندن آبجکت زمان فعلی دقیقاً به وقت تهران"""
     return datetime.now(TEHRAN_TZ)
+
 
 def now_tehran_str() -> str:
     """
@@ -19,13 +21,21 @@ def now_tehran_str() -> str:
     """
     return now_tehran().isoformat(timespec="seconds")
 
+
 def expiry_threshold_str(days: int = DATA_EXPIRY_DAYS) -> str:
     """
-    محاسبه مرز زمانی انقضا (۱۴ روز قبل به وقت تهران).
+    محاسبه مرز زمانی انقضا به وقت تهران (پیش‌فرض: ۷ روز برای کدهای تخفیف).
     هر رکوردی که created_at آن از این رشته کوچک‌تر باشد، منقضی محسوب می‌شود.
     """
-    threshold = now_tehran() - timedelta(days=days)
+    safe_days = max(1, int(days))
+    threshold = now_tehran() - timedelta(days=safe_days)
     return threshold.isoformat(timespec="seconds")
+
+
+def config_expiry_threshold_str() -> str:
+    """محاسبه مرز زمانی انقضای ۵ روزه مخصوص کانفیگ‌ها به وقت تهران"""
+    return expiry_threshold_str(CONFIG_EXPIRY_DAYS)
+
 
 def format_tehran_for_user(iso_str: str) -> str:
     """تبدیل رشته ISO ذخیره شده در دیتابیس به فرمت خوانا برای نمایش در پنل ادمین"""

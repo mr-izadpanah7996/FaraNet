@@ -1,7 +1,11 @@
 import hashlib
 from typing import Optional
 from database.db import get_connection
-from utils.time_helper import now_tehran_str, expiry_threshold_str
+from utils.time_helper import (
+    now_tehran_str,
+    expiry_threshold_str,
+    config_expiry_threshold_str,
+)
 from config import REFERRAL_TARGET, MAX_FAILED_PINGS
 
 ALLOWED_TABLES = {"proxies", "configs"}
@@ -361,15 +365,24 @@ async def upsert_config(
 
 
 async def get_active_configs(offset: int = 0, limit: int = 4) -> tuple[list[dict], int]:
-    """دریافت کانفیگ‌های فعال مرتب‌شده از پایین‌ترین به بالاترین پینگ واقعی"""
+    """دریافت کانفیگ‌های فعال و منقضی‌نشده (زیر ۵ روز) مرتب‌شده از پایین‌ترین به بالاترین پینگ"""
+    config_cutoff = config_expiry_threshold_str()
     conn = await get_connection()
     try:
-        count_cur = await conn.execute("SELECT COUNT(*) as cnt FROM configs WHERE is_active = 1")
+        count_cur = await conn.execute(
+            "SELECT COUNT(*) as cnt FROM configs WHERE is_active = 1 AND created_at >= ?",
+            (config_cutoff,)
+        )
         total = (await count_cur.fetchone())["cnt"]
 
         cur = await conn.execute(
-            "SELECT * FROM configs WHERE is_active = 1 ORDER BY ping_ms ASC, id DESC LIMIT ? OFFSET ?",
-            (limit, offset)
+            """
+            SELECT * FROM configs
+            WHERE is_active = 1 AND created_at >= ?
+            ORDER BY ping_ms ASC, id DESC
+            LIMIT ? OFFSET ?
+            """,
+            (config_cutoff, limit, offset)
         )
         return [dict(r) for r in await cur.fetchall()], total
     finally:
@@ -539,16 +552,19 @@ async def add_emergency_configs(config_lines: list[str]) -> int:
 
 async def cleanup_expired_data() -> dict:
     """
-    حذف خودکار کدهای تخفیف قدیمی‌تر از بازه انقضا (۷ روز) به وقت تهران.
-    حذف پروکسی‌ها و کانفیگ‌ها بر اساس زمان نیست و صرفاً از طریق تست سلامت (۳ خطای متوالی) انجام می‌شود.
+    حذف خودکار کدهای تخفیف قدیمی‌تر از ۷ روز و کانفیگ‌های قدیمی‌تر از ۵ روز به وقت تهران.
+    حذف پروکسی‌ها بر اساس زمان نیست و صرفاً از طریق تست سلامت (۳ خطای متوالی) انجام می‌شود.
     """
-    cutoff = expiry_threshold_str()
+    discount_cutoff = expiry_threshold_str()
+    config_cutoff = config_expiry_threshold_str()
     conn = await get_connection()
     try:
-        d_cur = await conn.execute("DELETE FROM discounts WHERE created_at < ?", (cutoff,))
+        d_cur = await conn.execute("DELETE FROM discounts WHERE created_at < ?", (discount_cutoff,))
+        c_cur = await conn.execute("DELETE FROM configs WHERE created_at < ?", (config_cutoff,))
         await conn.commit()
         return {
             "discounts_deleted": d_cur.rowcount,
+            "configs_deleted": c_cur.rowcount,
         }
     finally:
         await conn.close()

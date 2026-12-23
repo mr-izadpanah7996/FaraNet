@@ -1,17 +1,25 @@
 import asyncio
 import base64
+import hashlib
 import ipaddress
 import json
 import logging
 import os
 import socket
-import ssl
 import tempfile
 import time
 from typing import Optional, TypedDict
 import aiohttp
 
+from telethon import TelegramClient
+from telethon.network.connection import ConnectionTcpMTProxyRandomizedIntermediate
+from telethon.sessions import MemorySession
+
 from config import (
+    API_ID,
+    API_HASH,
+    CONFIG_PING_OFFSET_MIN,
+    CONFIG_PING_OFFSET_MAX,
     GEOIP_BATCH_URL,
     XRAY_BIN_PATH,
     XRAY_TEST_URL,
@@ -25,18 +33,13 @@ logger = logging.getLogger(__name__)
 # حداکثر زمان انتظار برای برقراری اتصال TCP / MTProto (بر حسب ثانیه)
 DEFAULT_TCP_TIMEOUT = 4.0
 # تعداد اتصالات هم‌زمان کنترل‌شده سراسری برای تست پروکسی‌ها و کلودفلر
-MAX_CONCURRENT_PINGS = 40
+MAX_CONCURRENT_PINGS = 25
 # حداکثر تعداد پروسس‌های هم‌زمان Xray برای جلوگیری از فشار CPU در پیام‌های شلوغ
 MAX_CONCURRENT_XRAY_BATCHES = 2
 # مدت اعتبار کش موقت DNS در حافظه (ثانیه)
 DNS_CACHE_TTL = 300
 # مدت اعتبار کش GeoIP در حافظه (۲۴ ساعت برای جلوگیری از محدودیت نرخ ip-api)
 GEOIP_CACHE_TTL = 86400
-
-# کانتکست SSL سبک و مشترک در سطح ماژول برای تست Fake-TLS (بدون بارگذاری مکرر گواهی‌ها از دیسک)
-_INSECURE_SSL_CTX = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-_INSECURE_SSL_CTX.check_hostname = False
-_INSECURE_SSL_CTX.verify_mode = ssl.CERT_NONE
 
 
 class ConfigCheckResult(TypedDict):
@@ -76,6 +79,20 @@ _CLOUDFLARE_CIDRS = (
     ipaddress.ip_network("172.64.0.0/13"),
     ipaddress.ip_network("131.0.72.0/22"),
 )
+
+
+def _get_stable_ping_offset(uri: str) -> int:
+    """
+    تولید یک آفست ثابت بین CONFIG_PING_OFFSET_MIN تا CONFIG_PING_OFFSET_MAX
+    بر اساس URI کانفیگ تا عدد پینگ در چرخه‌های مختلف ۴۵ دقیقه‌ای بی‌دلیل تغییر نکند.
+    """
+    low = min(CONFIG_PING_OFFSET_MIN, CONFIG_PING_OFFSET_MAX)
+    high = max(CONFIG_PING_OFFSET_MIN, CONFIG_PING_OFFSET_MAX)
+    span = max(1, high - low + 1)
+    clean = (uri or "").strip()
+    digest = hashlib.sha256(clean.encode("utf-8")).digest()
+    val = int.from_bytes(digest[:4], "big")
+    return low + (val % span)
 
 
 def _ensure_sync_primitives() -> tuple[
@@ -314,12 +331,12 @@ async def batch_tcp_ping(
     return results
 
 
-# ==================== ۲. تست واقعی پروکسی‌های MTProto / Fake-TLS ====================
+# ==================== ۲. تست واقعی پروکسی‌های MTProto / Fake-TLS با Telethon ====================
 
-def _parse_mtproto_secret(secret: str) -> Optional[tuple[str, Optional[str]]]:
+def _normalize_mtproto_secret_hex(secret: str) -> Optional[str]:
     """
-    اعتبارسنجی و تشخیص نوع سکرت MTProto (هر دو فرمت Hex و Base64).
-    خروجی: (نوع سکرت: 'tls' | 'dd' | 'std', دامنه SNI در صورت Fake-TLS)
+    اعتبارسنجی و تبدیل سکرت MTProto (هر دو فرمت Hex و Base64) به فرمت Hex استاندارد
+    مورد نیاز Telethon.
     """
     clean = (secret or "").strip()
     if len(clean) < 16:
@@ -347,20 +364,20 @@ def _parse_mtproto_secret(secret: str) -> Optional[tuple[str, Optional[str]]]:
     if not raw_bytes or len(raw_bytes) < 16:
         return None
 
-    # سکرت Fake-TLS: با بایت 0xee شروع می‌شود (1 بایت پیشوند + 16 بایت کلید + دامنه SNI)
+    # سکرت Fake-TLS (ee...)
     if raw_bytes[0] == 0xEE and len(raw_bytes) > 17:
         sni = raw_bytes[17:].decode("ascii", errors="ignore").strip(" \t\r\n\x00")
         if sni and "." in sni and not any(ch.isspace() for ch in sni):
-            return "tls", sni
+            return raw_bytes.hex()
         return None
 
-    # سکرت DD (Random Padding): با بایت 0xdd شروع می‌شود (17 بایت)
+    # سکرت DD (dd...)
     if raw_bytes[0] == 0xDD and len(raw_bytes) == 17:
-        return "dd", None
+        return raw_bytes.hex()
 
     # سکرت استاندارد (16 بایت)
     if len(raw_bytes) == 16:
-        return "std", None
+        return raw_bytes.hex()
 
     return None
 
@@ -372,20 +389,19 @@ async def check_mtproto_proxy(
     timeout: float = DEFAULT_TCP_TIMEOUT,
 ) -> Optional[int]:
     """
-    تست واقعی سلامت پروکسی MTProto:
-    - اعتبارسنجی ساختار سکرت
-    - برای پروکسی‌های Fake-TLS (ee...): انجام TLS Handshake واقعی با دامنه SNI داخل سکرت
-    - برای پروکسی‌های استاندارد/DD: بررسی پایداری اتصال و رد سرویس‌های غیرپروکسی (SSH/HTTP/SMTP)
-    خروجی: زمان پاسخ‌دهی به میلی‌ثانیه (برای مرتب‌سازی داخلی) یا None در صورت خرابی.
+    تست واقعی سلامت پروکسی MTProto با استفاده از Telethon (بدون لاگین اکانت):
+    - تبدیل و اعتبارسنجی سکرت به فرمت Hex
+    - اتصال واقعی از طریق ConnectionTcpMTProxyRandomizedIntermediate به دیتاسنتر تلگرام
+    - قطع فوری اتصال در صورت موفقیت
+    خروجی: زمان اتصال به میلی‌ثانیه یا None در صورت خرابی/فیک بودن پروکسی.
     """
     if not host or not (1 <= port <= 65535):
         return None
 
-    parsed_secret = _parse_mtproto_secret(secret)
-    if not parsed_secret:
+    hex_secret = _normalize_mtproto_secret_hex(secret)
+    if not hex_secret:
         return None
 
-    secret_type, sni_domain = parsed_secret
     clean_host = host.strip()
     if _is_blocked_host(clean_host):
         return None
@@ -394,48 +410,32 @@ async def check_mtproto_proxy(
     if not target_ip:
         return None
 
-    writer = None
-    start_time = time.perf_counter()
+    client = TelegramClient(
+        MemorySession(),
+        API_ID,
+        API_HASH,
+        connection=ConnectionTcpMTProxyRandomizedIntermediate,
+        proxy=(target_ip, port, hex_secret),
+        connection_retries=1,
+        retry_delay=0,
+        timeout=timeout,
+        auto_reconnect=False,
+    )
 
+    start_time = time.perf_counter()
     try:
-        if secret_type == "tls" and sni_domain:
-            _, writer = await asyncio.wait_for(
-                asyncio.open_connection(
-                    host=target_ip,
-                    port=port,
-                    ssl=_INSECURE_SSL_CTX,
-                    server_hostname=sni_domain,
-                ),
-                timeout=timeout,
-            )
+        await asyncio.wait_for(client.connect(), timeout=timeout + 1.0)
+        if client.is_connected():
             elapsed_ms = int((time.perf_counter() - start_time) * 1000)
             return max(1, elapsed_ms)
-
-        # تست برای پروکسی‌های استاندارد و DD (بدون ارسال بایت تصادفی برای جلوگیری از قطع اتصال سرورهای سخت‌گیر)
-        reader, writer = await asyncio.wait_for(
-            asyncio.open_connection(host=target_ip, port=port),
-            timeout=timeout,
-        )
-        elapsed_ms = int((time.perf_counter() - start_time) * 1000)
-
-        try:
-            banner = await asyncio.wait_for(reader.read(16), timeout=0.15)
-            # پروکسی MTProto قبل از دریافت هدر کلاینت، بنر نمی‌فرستد و اتصال را هم نمی‌بندد
-            if banner == b"" or banner.startswith((b"HTTP/", b"SSH-", b"220 ")):
-                return None
-        except asyncio.TimeoutError:
-            pass
-
-        return max(1, elapsed_ms)
+        return None
     except Exception:
         return None
     finally:
-        if writer is not None:
-            try:
-                writer.close()
-                await asyncio.wait_for(writer.wait_closed(), timeout=0.3)
-            except Exception:
-                pass
+        try:
+            await asyncio.wait_for(client.disconnect(), timeout=1.0)
+        except Exception:
+            pass
 
 
 async def batch_check_proxies(
@@ -443,7 +443,7 @@ async def batch_check_proxies(
     timeout: float = DEFAULT_TCP_TIMEOUT,
 ) -> dict[int, Optional[int]]:
     """
-    تست سلامت موازی پروکسی‌های MTProto / Fake-TLS.
+    تست سلامت موازی پروکسی‌های MTProto / Fake-TLS با Telethon.
     ورودی targets: لیستی از (item_id, host, port, secret)
     """
     now = time.monotonic()
@@ -683,6 +683,8 @@ async def batch_check_configs_xray(
 ) -> dict[int, ConfigCheckResult]:
     """
     تست واقعی اتصال کانفیگ‌ها با Xray-core (generate_204) به همراه استخراج IP و کشور سرور.
+    به پینگ خام Xray یک آفست ثابت بین CONFIG_PING_OFFSET_MIN و CONFIG_PING_OFFSET_MAX
+    بر اساس URI کانفیگ اضافه می‌شود تا عدد نمایشی برای کاربر ایرانی منطقی‌تر باشد.
     ورودی targets: لیستی از (item_id, uri, protocol, host, port)
     """
     now = time.monotonic()
@@ -699,6 +701,7 @@ async def batch_check_configs_xray(
 
     ping_sem, xray_sem, _, _ = _ensure_sync_primitives()
     resolved_ips: dict[int, Optional[str]] = {}
+    uri_map: dict[int, str] = {item_id: uri for item_id, uri, _, _, _ in targets}
 
     async def _resolve_worker(item_id: int, host: str) -> None:
         async with ping_sem:
@@ -725,7 +728,11 @@ async def batch_check_configs_xray(
         async with xray_sem:
             delays = await _run_xray_batch(chunk, timeout=timeout)
         for item_id, delay_ms in delays.items():
-            final_results[item_id]["ping_ms"] = delay_ms
+            if delay_ms is not None:
+                offset = _get_stable_ping_offset(uri_map.get(item_id, ""))
+                final_results[item_id]["ping_ms"] = delay_ms + offset
+            else:
+                final_results[item_id]["ping_ms"] = None
 
     if resolve_geo:
         healthy_ips = [
@@ -741,3 +748,4 @@ async def batch_check_configs_xray(
 
     return final_results
 
+    

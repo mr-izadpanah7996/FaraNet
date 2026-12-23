@@ -5,6 +5,8 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.interval import IntervalTrigger
 
 from config import (
+    CONFIG_EXPIRY_DAYS,
+    DATA_EXPIRY_DAYS,
     PING_INTERVAL_MINUTES,
     CLOUDFLARE_INTERVAL_HOURS,
     MAX_FAILED_PINGS,
@@ -180,8 +182,23 @@ async def _recheck_table_items(table_name: str, label_fa: str) -> None:
         logger.error(f"خطا در چرخه تست سلامت {label_fa}: {e}", exc_info=True)
 
 
+async def cleanup_expired_records() -> None:
+    """حذف خودکار کدهای تخفیف قدیمی‌تر از ۷ روز و کانفیگ‌های قدیمی‌تر از ۵ روز به وقت تهران"""
+    try:
+        deleted_stats = await cleanup_expired_data()
+        total_removed = sum(deleted_stats.values())
+        if total_removed > 0:
+            logger.info(
+                f"پاکسازی انقضا انجام شد (تخفیف > {DATA_EXPIRY_DAYS} روز، کانفیگ > {CONFIG_EXPIRY_DAYS} روز): "
+                f"{deleted_stats}"
+            )
+    except Exception as e:
+        logger.error(f"خطا در پاکسازی رکوردهای منقضی‌شده: {e}", exc_info=True)
+
+
 async def recheck_all_proxies_and_configs() -> None:
-    """تست سلامت دوره‌ای هر ۴۵ دقیقه یک‌بار"""
+    """پاکسازی موارد منقضی‌شده و سپس تست سلامت دوره‌ای هر ۴۵ دقیقه یک‌بار"""
+    await cleanup_expired_records()
     logger.info("شروع چرخه تست سلامت ۴۵ دقیقه‌ای پروکسی‌ها و کانفیگ‌ها...")
     await _recheck_table_items("proxies", "پروکسی")
     await _recheck_table_items("configs", "کانفیگ")
@@ -195,17 +212,6 @@ async def refresh_cloudflare_ips() -> None:
         logger.info(f"نتیجه آپدیت کلودفلر: {summary}")
     except Exception as e:
         logger.error(f"خطا در به‌روزرسانی آی‌پی‌های کلودفلر: {e}", exc_info=True)
-
-
-async def cleanup_expired_records() -> None:
-    """حذف خودکار کدهای تخفیف قدیمی‌تر از ۷ روز به وقت تهران"""
-    try:
-        deleted_stats = await cleanup_expired_data()
-        total_removed = sum(deleted_stats.values())
-        if total_removed > 0:
-            logger.info(f"پاکسازی انقضای ۷ روزه کدهای تخفیف انجام شد: {deleted_stats}")
-    except Exception as e:
-        logger.error(f"خطا در پاکسازی کدهای تخفیف منقضی‌شده: {e}", exc_info=True)
 
 
 def setup_scheduler() -> AsyncIOScheduler:
@@ -222,7 +228,7 @@ def setup_scheduler() -> AsyncIOScheduler:
         },
     )
 
-    # ۱. تست سلامت پروکسی‌ها (MTProto) و کانفیگ‌ها (Xray-core) هر ۴۵ دقیقه
+    # ۱. تست سلامت پروکسی‌ها (MTProto/Telethon) و کانفیگ‌ها (Xray-core) هر ۴۵ دقیقه
     scheduler.add_job(
         recheck_all_proxies_and_configs,
         trigger=IntervalTrigger(minutes=ping_interval, timezone=TEHRAN_TZ),
@@ -245,12 +251,12 @@ def setup_scheduler() -> AsyncIOScheduler:
         replace_existing=True,
     )
 
-    # ۳. بررسی انقضای ۷ روزه کدهای تخفیف هر ۱ ساعت
+    # ۳. بررسی انقضای ۷ روزه کدهای تخفیف و ۵ روزه کانفیگ‌ها هر ۱ ساعت
     scheduler.add_job(
         cleanup_expired_records,
         trigger=IntervalTrigger(hours=1, timezone=TEHRAN_TZ),
         id="cleanup_expired_job",
-        name="پاکسازی کدهای تخفیف منقضی‌شده",
+        name="پاکسازی کدهای تخفیف و کانفیگ‌های منقضی‌شده",
         replace_existing=True,
     )
 
