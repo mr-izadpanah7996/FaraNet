@@ -5,7 +5,7 @@ from .admin import router as admin_router
 from .proxy import router as proxy_router
 from .config import router as config_router
 from .clean_ip import router as clean_ip_router
-from .discount import router as discount_router
+from .dns import router as dns_router
 from .referral import router as referral_router
 from .vip import router as vip_router
 
@@ -22,7 +22,7 @@ main_router.include_routers(
     proxy_router,
     config_router,
     clean_ip_router,
-    discount_router,
+    dns_router,
     referral_router,
     vip_router,
 )

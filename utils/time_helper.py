@@ -1,6 +1,6 @@
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
-from config import TIMEZONE, DATA_EXPIRY_DAYS, CONFIG_EXPIRY_DAYS
+from config import TIMEZONE, CONFIG_EXPIRY_DAYS
 
 # بارگذاری ایمن منطقه زمانی تهران (با پشتیبان +03:30 در صورت نبود tzdata)
 try:
@@ -22,9 +22,9 @@ def now_tehran_str() -> str:
     return now_tehran().isoformat(timespec="seconds")
 
 
-def expiry_threshold_str(days: int = DATA_EXPIRY_DAYS) -> str:
+def expiry_threshold_str(days: int = CONFIG_EXPIRY_DAYS) -> str:
     """
-    محاسبه مرز زمانی انقضا به وقت تهران (پیش‌فرض: ۷ روز برای کدهای تخفیف).
+    محاسبه مرز زمانی انقضا به وقت تهران (پیش‌فرض: ۵ روز).
     هر رکوردی که created_at آن از این رشته کوچک‌تر باشد، منقضی محسوب می‌شود.
     """
     safe_days = max(1, int(days))

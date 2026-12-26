@@ -1,6 +1,7 @@
 import html
 import logging
 from aiogram import Router, F, Bot
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import CommandStart, CommandObject
 from aiogram.fsm.context import FSMContext
 from aiogram.types import Message, CallbackQuery
@@ -40,7 +41,7 @@ def _build_welcome_text(full_name: str) -> str:
         "• <b>🛡 پروکسی‌های پرسرعت تلگرام</b> (تست‌شده و مرتب بر اساس کمترین پینگ)\n"
         "• <b>🚀 کانفیگ‌های V2Ray</b> (بررسی‌ شده از نظر سلامت اتصال و مرتب شده بر اساس کمترین پینگ)\n"
         "• <b>🌐 آی‌پی‌های تمیز کلودفلر</b> (تفکیک‌شده برای همراه اول، ایرانسل و مخابرات)\n"
-        "• <b>🎁 کدهای تخفیف روزانه</b>\n\n"
+        "• <b>🔎 DNS یاب</b> (رفع تحریم، گیمینگ و عمومی با کپی تک‌لمسی)\n\n"
         "👇 یکی از گزینه‌های منوی زیر را انتخاب کنید:"
     )
 
@@ -136,9 +137,32 @@ async def callback_check_sponsor_sub(
     bot: Bot,
     is_admin: bool = False,
 ) -> None:
-    """تایید مجدد عضویت اسپانسر پس از عبور از ForceJoinMiddleware"""
+    """تایید مجدد عضویت اسپانسر (لایه دوم امنیتی مستقیم علاوه بر ForceJoinMiddleware)"""
     if not callback.from_user:
         return
+
+    if not is_admin:
+        missing_sponsors = await check_user_missing_sponsors(
+            bot=bot,
+            user_id=callback.from_user.id,
+            bypass_cache=True,
+        )
+        if missing_sponsors:
+            await callback.answer("❌ هنوز در تمام کانال‌های اسپانسر عضو نشده‌اید!", show_alert=True)
+            if callback.message:
+                join_text = (
+                    "🔒 <b>قفل عضویت اسپانسر</b>\n\n"
+                    "برای استفاده رایگان از امکانات ربات، ابتدا در کانال‌های زیر عضو شوید و سپس روی دکمه "
+                    "<b>«✅ عضو شدم | بررسی مجدد»</b> بزنید:"
+                )
+                try:
+                    await callback.message.edit_text(
+                        join_text,
+                        reply_markup=get_sponsor_join_keyboard(missing_sponsors),
+                    )
+                except TelegramBadRequest:
+                    pass
+            return
 
     await _process_referral_verification(bot, callback.from_user.id)
     await callback.answer("✅ عضویت شما تایید شد! خوش آمدید.", show_alert=False)

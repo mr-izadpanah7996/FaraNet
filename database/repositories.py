@@ -1,14 +1,13 @@
-import hashlib
 from typing import Optional
 from database.db import get_connection
 from utils.time_helper import (
     now_tehran_str,
-    expiry_threshold_str,
     config_expiry_threshold_str,
 )
 from config import REFERRAL_TARGET, MAX_FAILED_PINGS
 
 ALLOWED_TABLES = {"proxies", "configs"}
+ALLOWED_DNS_CATEGORIES = {"anti_sanction", "gaming", "general"}
 
 
 # ==================== ۱. بخش کاربران و زیرمجموعه‌گیری ====================
@@ -461,7 +460,7 @@ async def update_health_status(table: str, item_id: int, ping_ms: Optional[int])
         await conn.close()
 
 
-# ==================== ۴. بخش آی‌پی کلودفلر، کد تخفیف و کانفیگ اضطراری ====================
+# ==================== ۴. بخش آی‌پی کلودفلر، DNS و کانفیگ اضطراری ====================
 
 async def replace_clean_ips(operator: str, ip_list: list[tuple[str, int]]) -> None:
     """جایگزینی آی‌پی‌های تمیز جدید برای یک اپراتور خاص"""
@@ -496,36 +495,86 @@ async def get_clean_ips(operator: str, limit: int = 15) -> list[dict]:
         await conn.close()
 
 
-async def add_discount_code(clean_text: str) -> bool:
-    normalized_display = clean_text.strip()
-    if not normalized_display:
-        return False
-    # نرمال‌سازی فاصله‌ها برای جلوگیری از ذخیره کدهای تخفیف تکراری با فاصله متفاوت
-    canonical = " ".join(normalized_display.split())
-    content_hash = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+async def replace_dns_servers(
+    category: str,
+    dns_list: list[tuple[str, str, Optional[str], int]]
+) -> None:
+    """
+    جایگزینی اتمیک لیست سرورهای DNS برای یک دسته‌بندی مشخص.
+    ورودی dns_list: لیستی از تاپل‌های (name, primary_ip, secondary_ip, ping_ms)
+    """
+    if category not in ALLOWED_DNS_CATEGORIES:
+        raise ValueError(f"دسته‌بندی DNS نامعتبر است: {category}")
+    if not dns_list:
+        return
+
     conn = await get_connection()
+    now = now_tehran_str()
     try:
-        cur = await conn.execute(
-            "INSERT OR IGNORE INTO discounts (content_hash, clean_text, created_at) VALUES (?, ?, ?)",
-            (content_hash, normalized_display, now_tehran_str())
+        await conn.execute("BEGIN IMMEDIATE;")
+        await conn.execute("DELETE FROM dns_servers WHERE category = ?", (category,))
+        await conn.executemany(
+            """
+            INSERT OR IGNORE INTO dns_servers (name, primary_ip, secondary_ip, category, ping_ms, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    name.strip(),
+                    primary_ip.strip(),
+                    secondary_ip.strip() if (secondary_ip and secondary_ip.strip()) else None,
+                    category,
+                    max(0, int(ping_ms)),
+                    now,
+                )
+                for name, primary_ip, secondary_ip, ping_ms in dns_list
+            ]
         )
         await conn.commit()
-        return cur.rowcount > 0
+    except Exception:
+        await conn.rollback()
+        raise
     finally:
         await conn.close()
 
 
-async def get_latest_discounts(offset: int = 0, limit: int = 5) -> tuple[list[dict], int]:
+async def get_dns_servers(category: Optional[str] = None, limit: int = 30) -> list[dict]:
+    """دریافت سرورهای DNS مرتب‌شده بر اساس کمترین پینگ"""
     conn = await get_connection()
     try:
-        count_cur = await conn.execute("SELECT COUNT(*) as cnt FROM discounts")
-        total = (await count_cur.fetchone())["cnt"]
+        if category:
+            if category not in ALLOWED_DNS_CATEGORIES:
+                raise ValueError(f"دسته‌بندی DNS نامعتبر است: {category}")
+            cur = await conn.execute(
+                """
+                SELECT * FROM dns_servers
+                WHERE category = ?
+                ORDER BY ping_ms ASC, id ASC
+                LIMIT ?
+                """,
+                (category, limit)
+            )
+        else:
+            cur = await conn.execute(
+                """
+                SELECT * FROM dns_servers
+                ORDER BY category ASC, ping_ms ASC, id ASC
+                LIMIT ?
+                """,
+                (limit,)
+            )
+        return [dict(r) for r in await cur.fetchall()]
+    finally:
+        await conn.close()
 
-        cur = await conn.execute(
-            "SELECT * FROM discounts ORDER BY id DESC LIMIT ? OFFSET ?",
-            (limit, offset)
-        )
-        return [dict(r) for r in await cur.fetchall()], total
+
+async def get_latest_dns_update_time() -> Optional[str]:
+    """دریافت زمان آخرین به‌روزرسانی لیست DNSها"""
+    conn = await get_connection()
+    try:
+        cur = await conn.execute("SELECT MAX(updated_at) as latest FROM dns_servers")
+        row = await cur.fetchone()
+        return row["latest"] if (row and row["latest"]) else None
     finally:
         await conn.close()
 
@@ -552,18 +601,15 @@ async def add_emergency_configs(config_lines: list[str]) -> int:
 
 async def cleanup_expired_data() -> dict:
     """
-    حذف خودکار کدهای تخفیف قدیمی‌تر از ۷ روز و کانفیگ‌های قدیمی‌تر از ۵ روز به وقت تهران.
+    حذف خودکار کانفیگ‌های قدیمی‌تر از ۵ روز به وقت تهران.
     حذف پروکسی‌ها بر اساس زمان نیست و صرفاً از طریق تست سلامت (۳ خطای متوالی) انجام می‌شود.
     """
-    discount_cutoff = expiry_threshold_str()
     config_cutoff = config_expiry_threshold_str()
     conn = await get_connection()
     try:
-        d_cur = await conn.execute("DELETE FROM discounts WHERE created_at < ?", (discount_cutoff,))
         c_cur = await conn.execute("DELETE FROM configs WHERE created_at < ?", (config_cutoff,))
         await conn.commit()
         return {
-            "discounts_deleted": d_cur.rowcount,
             "configs_deleted": c_cur.rowcount,
         }
     finally:
@@ -606,7 +652,7 @@ async def get_admin_stats() -> dict:
         )
         c_row = await configs_cur.fetchone()
 
-        discounts_total = (await (await conn.execute("SELECT COUNT(*) as c FROM discounts")).fetchone())["c"]
+        dns_total = (await (await conn.execute("SELECT COUNT(*) as c FROM dns_servers")).fetchone())["c"]
 
         em_cur = await conn.execute(
             """
@@ -642,7 +688,7 @@ async def get_admin_stats() -> dict:
             "proxies_active": p_row["active"],
             "configs_total": c_row["total"],
             "configs_active": c_row["active"],
-            "discounts_total": discounts_total,
+            "dns_total": dns_total,
             "emergency_avail": em_row["avail"],
             "emergency_used": em_row["used"],
             "pending_rewards_total": u_row["pending_total"],

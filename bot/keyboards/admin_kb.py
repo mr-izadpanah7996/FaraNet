@@ -35,7 +35,7 @@ def get_source_channels_keyboard(
 ) -> InlineKeyboardMarkup:
     """نمایش صفحه‌بندی‌شده کانال‌های منبع همراه با دکمه حذف و افزودن کانال جدید"""
     builder = InlineKeyboardBuilder()
-    type_labels = {"proxy": "پروکسی", "config": "کانفیگ", "discount": "تخفیف"}
+    type_labels = {"proxy": "پروکسی", "config": "کانفیگ"}
 
     total = len(channels)
     total_pages = max(1, math.ceil(total / per_page))
@@ -93,9 +93,6 @@ def get_source_type_select_keyboard() -> InlineKeyboardMarkup:
     builder.row(
         InlineKeyboardButton(text="🛡 منبع پروکسی", callback_data="admin:src_type:proxy"),
         InlineKeyboardButton(text="🚀 منبع کانفیگ", callback_data="admin:src_type:config"),
-    )
-    builder.row(
-        InlineKeyboardButton(text="🎁 منبع کد تخفیف", callback_data="admin:src_type:discount"),
     )
     builder.row(
         InlineKeyboardButton(text="🔙 بازگشت", callback_data="admin:sources:0"),

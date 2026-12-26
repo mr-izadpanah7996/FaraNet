@@ -72,7 +72,8 @@ async def check_user_missing_sponsors(
             return sp
         except Exception as e:
             logger.warning(f"خطا در بررسی عضویت کاربر {user_id} در اسپانسر {target}: {e}")
-            return None
+            # در حالت امن (Fail-closed)، تا وقتی عضویت تایید نشده اجازه عبور داده نمی‌شود
+            return sp
 
     results = await asyncio.gather(*[_check_single(sp) for sp in sponsors])
     missing = [sp for sp in results if sp is not None]

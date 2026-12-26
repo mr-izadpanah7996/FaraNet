@@ -6,9 +6,9 @@ from apscheduler.triggers.interval import IntervalTrigger
 
 from config import (
     CONFIG_EXPIRY_DAYS,
-    DATA_EXPIRY_DAYS,
     PING_INTERVAL_MINUTES,
     CLOUDFLARE_INTERVAL_HOURS,
+    DNS_INTERVAL_HOURS,
     MAX_FAILED_PINGS,
 )
 from utils.time_helper import TEHRAN_TZ, now_tehran, now_tehran_str
@@ -25,6 +25,7 @@ from scraper.health_checker import (
     batch_check_configs_xray,
 )
 from scraper.cloudflare_fetcher import update_all_clean_ips
+from scraper.dns_fetcher import update_all_dns_servers
 
 logger = logging.getLogger(__name__)
 
@@ -183,13 +184,13 @@ async def _recheck_table_items(table_name: str, label_fa: str) -> None:
 
 
 async def cleanup_expired_records() -> None:
-    """حذف خودکار کدهای تخفیف قدیمی‌تر از ۷ روز و کانفیگ‌های قدیمی‌تر از ۵ روز به وقت تهران"""
+    """حذف خودکار کانفیگ‌های قدیمی‌تر از ۵ روز به وقت تهران"""
     try:
         deleted_stats = await cleanup_expired_data()
         total_removed = sum(deleted_stats.values())
         if total_removed > 0:
             logger.info(
-                f"پاکسازی انقضا انجام شد (تخفیف > {DATA_EXPIRY_DAYS} روز، کانفیگ > {CONFIG_EXPIRY_DAYS} روز): "
+                f"پاکسازی انقضا انجام شد (کانفیگ > {CONFIG_EXPIRY_DAYS} روز): "
                 f"{deleted_stats}"
             )
     except Exception as e:
@@ -214,10 +215,21 @@ async def refresh_cloudflare_ips() -> None:
         logger.error(f"خطا در به‌روزرسانی آی‌پی‌های کلودفلر: {e}", exc_info=True)
 
 
+async def refresh_dns_servers() -> None:
+    """دریافت و به‌روزرسانی دوره‌ای سرورهای DNS از منابع گیت‌هاب"""
+    try:
+        logger.info("شروع به‌روزرسانی سرورهای DNS از منابع گیت‌هاب...")
+        summary = await update_all_dns_servers()
+        logger.info(f"نتیجه آپدیت DNSها: {summary}")
+    except Exception as e:
+        logger.error(f"خطا در به‌روزرسانی سرورهای DNS: {e}", exc_info=True)
+
+
 def setup_scheduler() -> AsyncIOScheduler:
     """پیکربندی و راه‌اندازی زمان‌بند به وقت تهران با جلوگیری از تداخل منابع"""
     ping_interval = max(1, int(PING_INTERVAL_MINUTES))
     cf_interval = max(1, int(CLOUDFLARE_INTERVAL_HOURS))
+    dns_interval = max(1, int(DNS_INTERVAL_HOURS))
 
     scheduler = AsyncIOScheduler(
         timezone=TEHRAN_TZ,
@@ -251,12 +263,26 @@ def setup_scheduler() -> AsyncIOScheduler:
         replace_existing=True,
     )
 
-    # ۳. بررسی انقضای ۷ روزه کدهای تخفیف و ۵ روزه کانفیگ‌ها هر ۱ ساعت
+    # ۳. به‌روزرسانی سرورهای DNS هر ۶ ساعت (با ۱۰ دقیقه اختلاف فاز)
+    first_dns_run = now_tehran() + timedelta(minutes=10)
+    scheduler.add_job(
+        refresh_dns_servers,
+        trigger=IntervalTrigger(
+            hours=dns_interval,
+            start_date=first_dns_run,
+            timezone=TEHRAN_TZ,
+        ),
+        id="refresh_dns_job",
+        name="به‌روزرسانی ۶ ساعته سرورهای DNS",
+        replace_existing=True,
+    )
+
+    # ۴. بررسی انقضای ۵ روزه کانفیگ‌ها هر ۱ ساعت
     scheduler.add_job(
         cleanup_expired_records,
         trigger=IntervalTrigger(hours=1, timezone=TEHRAN_TZ),
         id="cleanup_expired_job",
-        name="پاکسازی کدهای تخفیف و کانفیگ‌های منقضی‌شده",
+        name="پاکسازی کانفیگ‌های منقضی‌شده",
         replace_existing=True,
     )
 

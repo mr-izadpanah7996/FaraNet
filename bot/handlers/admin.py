@@ -57,14 +57,13 @@ VALID_CONFIG_PREFIXES = (
 SOURCE_TYPE_NAMES = {
     "proxy": "🛡 پروکسی",
     "config": "🚀 کانفیگ",
-    "discount": "🎁 کد تخفیف",
 }
 
 MAIN_MENU_LABELS = frozenset({
     "🛡 دریافت پروکسی",
     "🚀 دریافت کانفیگ",
     "🌐 آی‌پی کلودفلر",
-    "🎁 کدهای تخفیف",
+    "🔎 DNS یاب",
     "👥 زیرمجموعه‌گیری و کانفیگ ویژه",
     "💎 حساب کاربری و VIP",
     "💬 پشتیبانی",
@@ -159,7 +158,7 @@ async def show_admin_stats(callback: CallbackQuery) -> None:
     proxies_total = stats.get("proxies_total", 0)
     configs_active = stats.get("configs_active", 0)
     configs_total = stats.get("configs_total", 0)
-    discounts_total = stats.get("discounts_total", 0)
+    dns_total = stats.get("dns_total", 0)
 
     emergency_avail = stats.get("emergency_avail", 0)
     emergency_used = stats.get("emergency_used", 0)
@@ -174,7 +173,7 @@ async def show_admin_stats(callback: CallbackQuery) -> None:
         "📦 <b>وضعیت مخازن محتوا:</b>",
         f"• پروکسی‌ها (فعال / کل): <b>{proxies_active}</b> / <b>{proxies_total}</b> عدد",
         f"• کانفیگ‌های V2Ray (فعال / کل): <b>{configs_active}</b> / <b>{configs_total}</b> عدد",
-        f"• کدهای تخفیف فعال: <b>{discounts_total}</b> عدد",
+        f"• سرورهای DNS ثبت‌شده: <b>{dns_total}</b> عدد",
         f"• کانفیگ اضطراری (موجود / مصرف‌شده): <b>{emergency_avail}</b> / <b>{emergency_used}</b>\n",
         "⚙️ <b>تنظیمات کانال‌ها:</b>",
         f"• کانال‌های منبع اسکرپر: <b>{len(sources_list)}</b> کانال",

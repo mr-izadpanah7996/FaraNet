@@ -49,10 +49,10 @@ DB_PATH: Path = DATA_DIR / "bot.db"
 # ثابت‌های قرارداد پروژه
 TIMEZONE: str = "Asia/Tehran"
 REFERRAL_TARGET: int = 3          # تعداد دعوت لازم برای دریافت ۱ کانفیگ اضطراری
-DATA_EXPIRY_DAYS: int = 7         # انقضای ۷ روزه برای بخش کدهای تخفیف
 CONFIG_EXPIRY_DAYS: int = 5       # انقضای ۵ روزه برای کانفیگ‌ها
 PING_INTERVAL_MINUTES: int = 45   # تست سلامت دوره‌ای کانفیگ‌ها و پروکسی‌ها هر ۴۵ دقیقه
 CLOUDFLARE_INTERVAL_HOURS: int = 2  # به‌روزرسانی آی‌پی‌های تمیز کلودفلر هر ۲ ساعت
+DNS_INTERVAL_HOURS: int = 6       # به‌روزرسانی لیست DNSها از منابع گیت‌هاب هر ۶ ساعت
 MAX_FAILED_PINGS: int = 3         # حذف پس از ۳ تست ناموفق متوالی
 PROXIES_PER_PAGE: int = 20        # ۲۰ پروکسی در هر صفحه (۱۰ چپ، ۱۰ راست)
 CONFIGS_PER_PAGE: int = 4         # ۴ کانفیگ در هر پیام

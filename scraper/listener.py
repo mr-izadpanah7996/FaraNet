@@ -11,12 +11,10 @@ from database.repositories import (
     get_source_channels,
     upsert_proxy,
     upsert_config,
-    add_discount_code,
 )
 from scraper.parser import (
     extract_proxies,
     extract_configs,
-    clean_discount_text,
 )
 from scraper.health_checker import batch_check_proxies, batch_check_configs_xray
 
@@ -197,16 +195,6 @@ async def _process_configs(text: str) -> None:
         logger.info(f"تعداد {saved_count} کانفیگ سالم (تست واقعی Xray) همراه با GeoIP ذخیره/آپدیت شد.")
 
 
-async def _process_discounts(text: str) -> None:
-    clean_text = clean_discount_text(text)
-    if not clean_text:
-        return
-
-    added = await add_discount_code(clean_text)
-    if added:
-        logger.info("یک کد تخفیف روزانه جدید پس از پاک‌سازی ذخیره شد.")
-
-
 def register_handlers(client: TelegramClient) -> None:
     """ثبت هندلر دریافت پیام‌های جدید روی کلاینت Telethon"""
 
@@ -232,8 +220,6 @@ def register_handlers(client: TelegramClient) -> None:
                 tasks.append(_process_proxies(full_text))
             if "config" in matched_types:
                 tasks.append(_process_configs(full_text))
-            if "discount" in matched_types and raw_text.strip():
-                tasks.append(_process_discounts(raw_text))
 
             if tasks:
                 results = await asyncio.gather(*tasks, return_exceptions=True)

@@ -35,7 +35,7 @@ def get_main_menu_keyboard(is_admin: bool = False) -> ReplyKeyboardMarkup:
     )
     builder.row(
         KeyboardButton(text="🌐 آی‌پی کلودفلر"),
-        KeyboardButton(text="🎁 کدهای تخفیف"),
+        KeyboardButton(text="🔎 DNS یاب"),
     )
     builder.row(
         KeyboardButton(text="👥 زیرمجموعه‌گیری و کانفیگ ویژه"),
@@ -130,7 +130,7 @@ def get_pagination_keyboard(
     total_count: int,
     per_page: int,
 ) -> InlineKeyboardMarkup:
-    """دکمه‌های ناوبری صفحه قبل و بعد همراه با شماره‌گذار صفحه برای کانفیگ‌ها و کدهای تخفیف"""
+    """دکمه‌های ناوبری صفحه قبل و بعد همراه با شماره‌گذار صفحه برای کانفیگ‌ها و سایر بخش‌ها"""
     builder = InlineKeyboardBuilder()
     safe_per_page = max(1, per_page)
     total_pages = max(1, math.ceil(total_count / safe_per_page))
@@ -164,6 +164,19 @@ def get_cloudflare_operators_keyboard() -> InlineKeyboardMarkup:
     )
     builder.row(
         InlineKeyboardButton(text="☎️ مخابرات (Mokhaberat)", callback_data="cf_op:mokhaberat"),
+    )
+    return builder.as_markup()
+
+
+def get_dns_categories_keyboard() -> InlineKeyboardMarkup:
+    """انتخاب دسته‌بندی برای دریافت سرورهای DNS"""
+    builder = InlineKeyboardBuilder()
+    builder.row(
+        InlineKeyboardButton(text="🛡 رفع تحریم", callback_data="dns_cat:anti_sanction"),
+        InlineKeyboardButton(text="🎮 گیمینگ", callback_data="dns_cat:gaming"),
+    )
+    builder.row(
+        InlineKeyboardButton(text="🌐 عمومی و ضدتبلیغ", callback_data="dns_cat:general"),
     )
     return builder.as_markup()
 
