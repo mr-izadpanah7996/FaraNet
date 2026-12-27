@@ -1,13 +1,80 @@
+import re
+from datetime import datetime, timedelta
 from typing import Optional
+import aiosqlite
+
 from database.db import get_connection
 from utils.time_helper import (
     now_tehran_str,
     config_expiry_threshold_str,
 )
-from config import REFERRAL_TARGET, MAX_FAILED_PINGS
+from config import (
+    REFERRAL_TARGET,
+    MAX_FAILED_PINGS,
+    ORDER_EXPIRY_DAYS,
+    SERVICE_NAME_MAX_LEN,
+)
 
 ALLOWED_TABLES = {"proxies", "configs"}
 ALLOWED_DNS_CATEGORIES = {"anti_sanction", "gaming", "general"}
+ALLOWED_DURATIONS = {1, 2, 3}
+ALLOWED_RECEIPT_TYPES = {"photo", "document", "text"}
+PAYMENT_CARDS_SETTING_KEY = "payment_cards_text"
+
+# هماهنگ با قید دیتابیس: فقط حروف و اعداد انگلیسی، حداکثر ۱۰ کاراکتر (امن برای match/search/fullmatch)
+_SAFE_SERVICE_NAME_MAX_LEN = min(10, max(1, int(SERVICE_NAME_MAX_LEN)))
+SERVICE_NAME_REGEX = re.compile(rf"^[A-Za-z0-9]{{1,{_SAFE_SERVICE_NAME_MAX_LEN}}}\Z")
+
+_ORDER_SELECT_SQL = """
+    SELECT
+        o.*,
+        u.full_name AS user_full_name,
+        u.username AS user_username
+    FROM orders o
+    LEFT JOIN users u ON u.user_id = o.user_id
+"""
+
+
+def _calculate_order_expiry_str(base_time_str: str, days: int = ORDER_EXPIRY_DAYS) -> str:
+    """محاسبه تاریخ انقضای سفارش دقیقاً مطابق فرمت خروجی now_tehran_str()"""
+    safe_days = max(1, int(days))
+    has_fraction = "." in base_time_str
+    is_utc_z = base_time_str.endswith("Z")
+    normalized = base_time_str[:-1] + "+00:00" if is_utc_z else base_time_str
+    dt = datetime.fromisoformat(normalized) + timedelta(days=safe_days)
+    if is_utc_z:
+        fmt = "%Y-%m-%dT%H:%M:%S.%fZ" if has_fraction else "%Y-%m-%dT%H:%M:%SZ"
+        return dt.strftime(fmt)
+    sep = "T" if "T" in base_time_str else " "
+    timespec = "microseconds" if has_fraction else "seconds"
+    return dt.isoformat(sep=sep, timespec=timespec)
+
+
+def _validate_duration_months(duration_months: int) -> int:
+    if (
+        isinstance(duration_months, bool)
+        or not isinstance(duration_months, int)
+        or duration_months not in ALLOWED_DURATIONS
+    ):
+        raise ValueError(f"مدت‌زمان پلن نامعتبر است: {duration_months}")
+    return duration_months
+
+
+def _validate_price_toman(price_toman: int) -> int:
+    if (
+        isinstance(price_toman, bool)
+        or not isinstance(price_toman, int)
+        or price_toman < 0
+    ):
+        raise ValueError("قیمت پلن باید یک عدد صحیح غیرمنفی باشد.")
+    return price_toman
+
+
+def _normalize_plan_name(name: str) -> str:
+    clean = " ".join((name or "").split())
+    if not clean:
+        raise ValueError("نام پلن نمی‌تواند خالی باشد.")
+    return clean
 
 
 # ==================== ۱. بخش کاربران و زیرمجموعه‌گیری ====================
@@ -50,7 +117,10 @@ async def register_user_if_new(
         await conn.commit()
         return True
     except Exception:
-        await conn.rollback()
+        try:
+            await conn.rollback()
+        except Exception:
+            pass
         raise
     finally:
         await conn.close()
@@ -148,7 +218,10 @@ async def confirm_referral_and_check_reward(user_id: int) -> Optional[dict]:
         await conn.commit()
         return result
     except Exception:
-        await conn.rollback()
+        try:
+            await conn.rollback()
+        except Exception:
+            pass
         raise
     finally:
         await conn.close()
@@ -192,7 +265,10 @@ async def claim_pending_rewards_for_users() -> list[tuple[int, str]]:
         await conn.commit()
         return delivered
     except Exception:
-        await conn.rollback()
+        try:
+            await conn.rollback()
+        except Exception:
+            pass
         raise
     finally:
         await conn.close()
@@ -454,7 +530,10 @@ async def update_health_status(table: str, item_id: int, ping_ms: Optional[int])
                     )
         await conn.commit()
     except Exception:
-        await conn.rollback()
+        try:
+            await conn.rollback()
+        except Exception:
+            pass
         raise
     finally:
         await conn.close()
@@ -477,7 +556,10 @@ async def replace_clean_ips(operator: str, ip_list: list[tuple[str, int]]) -> No
         )
         await conn.commit()
     except Exception:
-        await conn.rollback()
+        try:
+            await conn.rollback()
+        except Exception:
+            pass
         raise
     finally:
         await conn.close()
@@ -532,7 +614,10 @@ async def replace_dns_servers(
         )
         await conn.commit()
     except Exception:
-        await conn.rollback()
+        try:
+            await conn.rollback()
+        except Exception:
+            pass
         raise
     finally:
         await conn.close()
@@ -601,17 +686,36 @@ async def add_emergency_configs(config_lines: list[str]) -> int:
 
 async def cleanup_expired_data() -> dict:
     """
-    حذف خودکار کانفیگ‌های قدیمی‌تر از ۵ روز به وقت تهران.
+    حذف خودکار کانفیگ‌های قدیمی‌تر از ۵ روز و منقضی‌سازی سفارش‌های رهاشده بیش از ۷ روز به وقت تهران.
     حذف پروکسی‌ها بر اساس زمان نیست و صرفاً از طریق تست سلامت (۳ خطای متوالی) انجام می‌شود.
     """
     config_cutoff = config_expiry_threshold_str()
+    now = now_tehran_str()
     conn = await get_connection()
     try:
+        await conn.execute("BEGIN IMMEDIATE;")
         c_cur = await conn.execute("DELETE FROM configs WHERE created_at < ?", (config_cutoff,))
+        configs_deleted = c_cur.rowcount
+        o_cur = await conn.execute(
+            """
+            UPDATE orders
+            SET status = 'expired', updated_at = ?
+            WHERE status = 'awaiting_receipt' AND expires_at <= ?
+            """,
+            (now, now),
+        )
+        orders_expired = o_cur.rowcount
         await conn.commit()
         return {
-            "configs_deleted": c_cur.rowcount,
+            "configs_deleted": configs_deleted,
+            "orders_expired": orders_expired,
         }
+    except Exception:
+        try:
+            await conn.rollback()
+        except Exception:
+            pass
+        raise
     finally:
         await conn.close()
 
@@ -619,7 +723,7 @@ async def cleanup_expired_data() -> dict:
 # ==================== ۵. بخش آمار پنل ادمین ====================
 
 async def get_admin_stats() -> dict:
-    """آمار تجمیع‌شده سیستم، دیتابیس و عملکرد لینک‌های دعوت"""
+    """آمار تجمیع‌شده سیستم، دیتابیس، سفارش‌ها و عملکرد لینک‌های دعوت"""
     conn = await get_connection()
     try:
         users_cur = await conn.execute(
@@ -664,6 +768,24 @@ async def get_admin_stats() -> dict:
         )
         em_row = await em_cur.fetchone()
 
+        orders_cur = await conn.execute(
+            """
+            SELECT
+                COALESCE(SUM(CASE WHEN status = 'pending_review' THEN 1 ELSE 0 END), 0) as pending_cnt,
+                COALESCE(SUM(CASE WHEN status = 'approved' THEN 1 ELSE 0 END), 0) as approved_cnt,
+                COALESCE(SUM(CASE WHEN status = 'rejected' THEN 1 ELSE 0 END), 0) as rejected_cnt,
+                COALESCE(SUM(CASE WHEN status = 'approved' THEN price_toman ELSE 0 END), 0) as revenue_toman
+            FROM orders
+            """
+        )
+        o_row = await orders_cur.fetchone()
+
+        plans_active = (
+            await (
+                await conn.execute("SELECT COUNT(*) as c FROM subscription_plans WHERE is_active = 1")
+            ).fetchone()
+        )["c"]
+
         # آمار دقیق هر لینک دعوت (کل ورودها + تایید شده‌ها)
         top_ref_cur = await conn.execute(
             """
@@ -692,6 +814,11 @@ async def get_admin_stats() -> dict:
             "emergency_avail": em_row["avail"],
             "emergency_used": em_row["used"],
             "pending_rewards_total": u_row["pending_total"],
+            "orders_pending": o_row["pending_cnt"],
+            "orders_approved": o_row["approved_cnt"],
+            "orders_rejected": o_row["rejected_cnt"],
+            "orders_revenue_toman": o_row["revenue_toman"],
+            "plans_active": plans_active,
             "top_referrers": top_referrers,
         }
     finally:
@@ -730,6 +857,541 @@ async def get_all_user_ids() -> list[int]:
     try:
         cur = await conn.execute("SELECT user_id FROM users")
         return [r["user_id"] for r in await cur.fetchall()]
+    finally:
+        await conn.close()
+
+
+# ==================== ۶. بخش تعرفه‌های پویا و تنظیمات شماره کارت ====================
+
+async def get_setting(key: str, default: str = "") -> str:
+    """خواندن مقدار یک تنظیم پویا از جدول bot_settings"""
+    clean_key = (key or "").strip()
+    if not clean_key:
+        return default
+    conn = await get_connection()
+    try:
+        cur = await conn.execute("SELECT value FROM bot_settings WHERE key = ?", (clean_key,))
+        row = await cur.fetchone()
+        return row["value"] if row else default
+    finally:
+        await conn.close()
+
+
+async def set_setting(key: str, value: str) -> None:
+    """ثبت یا به‌روزرسانی مقدار یک تنظیم پویا در جدول bot_settings"""
+    clean_key = (key or "").strip()
+    if not clean_key:
+        raise ValueError("کلید تنظیمات نمی‌تواند خالی باشد.")
+    conn = await get_connection()
+    now = now_tehran_str()
+    try:
+        await conn.execute(
+            """
+            INSERT INTO bot_settings (key, value, updated_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(key) DO UPDATE SET
+                value = excluded.value,
+                updated_at = excluded.updated_at
+            """,
+            (clean_key, value if value is not None else "", now),
+        )
+        await conn.commit()
+    finally:
+        await conn.close()
+
+
+async def get_payment_cards_text() -> str:
+    """دریافت متن شماره کارت‌های فعال (رشته خالی یعنی هنوز کارتی تنظیم نشده است)"""
+    val = await get_setting(PAYMENT_CARDS_SETTING_KEY, "")
+    return val.strip()
+
+
+async def set_payment_cards_text(cards_text: str) -> None:
+    """به‌روزرسانی شماره کارت‌ها از پنل ادمین (بدون نیاز به ری‌استارت)"""
+    await set_setting(PAYMENT_CARDS_SETTING_KEY, (cards_text or "").strip())
+
+
+async def get_subscription_plans(
+    duration_months: Optional[int] = None,
+    active_only: bool = True,
+) -> list[dict]:
+    """دریافت لیست تعرفه‌ها با امکان فیلتر بر اساس مدت‌زمان و وضعیت فعال بودن"""
+    conditions: list[str] = []
+    params: list[int] = []
+
+    if duration_months is not None:
+        valid_duration = _validate_duration_months(duration_months)
+        conditions.append("duration_months = ?")
+        params.append(valid_duration)
+
+    if active_only:
+        conditions.append("is_active = 1")
+
+    where_sql = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+    conn = await get_connection()
+    try:
+        cur = await conn.execute(
+            f"""
+            SELECT * FROM subscription_plans
+            {where_sql}
+            ORDER BY duration_months ASC, price_toman ASC, id ASC
+            """,
+            tuple(params),
+        )
+        return [dict(r) for r in await cur.fetchall()]
+    finally:
+        await conn.close()
+
+
+async def get_subscription_plan(plan_id: int) -> Optional[dict]:
+    """دریافت مشخصات یک تعرفه بر اساس شناسه"""
+    conn = await get_connection()
+    try:
+        cur = await conn.execute("SELECT * FROM subscription_plans WHERE id = ?", (plan_id,))
+        row = await cur.fetchone()
+        return dict(row) if row else None
+    finally:
+        await conn.close()
+
+
+async def create_subscription_plan(
+    duration_months: int,
+    name: str,
+    price_toman: int,
+) -> Optional[int]:
+    """
+    افزودن تعرفه جدید.
+    در صورت تکراری بودن نام پلن در همان مدت‌زمان (چه فعال و چه غیرفعال، بدون حساسیت به حروف بزرگ/کوچک)، None برمی‌گرداند.
+    """
+    valid_duration = _validate_duration_months(duration_months)
+    clean_name = _normalize_plan_name(name)
+    valid_price = _validate_price_toman(price_toman)
+
+    conn = await get_connection()
+    now = now_tehran_str()
+    try:
+        cur = await conn.execute(
+            """
+            INSERT INTO subscription_plans
+                (duration_months, name, price_toman, is_active, updated_at)
+            VALUES (?, ?, ?, 1, ?)
+            """,
+            (valid_duration, clean_name, valid_price, now),
+        )
+        await conn.commit()
+        return cur.lastrowid if cur.rowcount > 0 else None
+    except aiosqlite.IntegrityError as e:
+        try:
+            await conn.rollback()
+        except Exception:
+            pass
+        if "unique" in str(e).lower():
+            return None
+        raise
+    finally:
+        await conn.close()
+
+
+async def update_subscription_plan_price(plan_id: int, new_price_toman: int) -> bool:
+    """ویرایش لحظه‌ای قیمت یک تعرفه از پنل ادمین"""
+    valid_price = _validate_price_toman(new_price_toman)
+
+    conn = await get_connection()
+    try:
+        cur = await conn.execute(
+            "UPDATE subscription_plans SET price_toman = ?, updated_at = ? WHERE id = ?",
+            (valid_price, now_tehran_str(), plan_id),
+        )
+        await conn.commit()
+        return cur.rowcount > 0
+    finally:
+        await conn.close()
+
+
+async def update_subscription_plan_name(plan_id: int, new_name: str) -> bool:
+    """ویرایش نام یک تعرفه (در صورت تکراری بودن یا یافت نشدن پلن، False برمی‌گرداند)"""
+    clean_name = _normalize_plan_name(new_name)
+
+    conn = await get_connection()
+    try:
+        cur = await conn.execute(
+            "UPDATE subscription_plans SET name = ?, updated_at = ? WHERE id = ?",
+            (clean_name, now_tehran_str(), plan_id),
+        )
+        await conn.commit()
+        return cur.rowcount > 0
+    except aiosqlite.IntegrityError as e:
+        try:
+            await conn.rollback()
+        except Exception:
+            pass
+        if "unique" in str(e).lower():
+            return False
+        raise
+    finally:
+        await conn.close()
+
+
+async def toggle_subscription_plan_active(
+    plan_id: int,
+    is_active: Optional[bool] = None,
+) -> Optional[bool]:
+    """
+    فعال یا غیرفعال‌سازی یک پلن بدون حذف رکورد.
+    خروجی: وضعیت جدید (True/False) یا None در صورت نبودن پلن.
+    """
+    conn = await get_connection()
+    try:
+        await conn.execute("BEGIN IMMEDIATE;")
+        cur = await conn.execute("SELECT is_active FROM subscription_plans WHERE id = ?", (plan_id,))
+        row = await cur.fetchone()
+        if not row:
+            await conn.commit()
+            return None
+
+        new_state = (1 - int(row["is_active"])) if is_active is None else (1 if is_active else 0)
+        await conn.execute(
+            "UPDATE subscription_plans SET is_active = ?, updated_at = ? WHERE id = ?",
+            (new_state, now_tehran_str(), plan_id),
+        )
+        await conn.commit()
+        return bool(new_state)
+    except Exception:
+        try:
+            await conn.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        await conn.close()
+
+
+async def delete_subscription_plan(plan_id: int) -> bool:
+    """حذف پلن (اسنپ‌شات سفارش‌های قبلی به دلیل ON DELETE SET NULL دست‌نخورده می‌ماند)"""
+    conn = await get_connection()
+    try:
+        cur = await conn.execute("DELETE FROM subscription_plans WHERE id = ?", (plan_id,))
+        await conn.commit()
+        return cur.rowcount > 0
+    finally:
+        await conn.close()
+
+
+# ==================== ۷. بخش سفارش‌های خرید اشتراک V2Ray ====================
+
+async def create_order(
+    user_id: int,
+    plan_id: int,
+    service_name: str,
+) -> Optional[dict]:
+    """
+    ثبت اتمیک سفارش جدید با اسنپ‌شات مشخصات لحظه خرید (نام، مدت، حجم و قیمت).
+    اگر کاربر یا پلن فعال وجود نداشته باشد، None برمی‌گرداند.
+    """
+    clean_name = (service_name or "").strip()
+    if not SERVICE_NAME_REGEX.fullmatch(clean_name):
+        raise ValueError("نام سرویس باید فقط شامل حروف و اعداد انگلیسی و حداکثر ۱۰ کاراکتر باشد.")
+
+    conn = await get_connection()
+    now = now_tehran_str()
+    expires_at = _calculate_order_expiry_str(now, ORDER_EXPIRY_DAYS)
+    try:
+        await conn.execute("BEGIN IMMEDIATE;")
+
+        user_cur = await conn.execute("SELECT user_id FROM users WHERE user_id = ?", (user_id,))
+        if not await user_cur.fetchone():
+            await conn.commit()
+            return None
+
+        plan_cur = await conn.execute(
+            """
+            SELECT id, duration_months, name, price_toman
+            FROM subscription_plans
+            WHERE id = ? AND is_active = 1
+            """,
+            (plan_id,),
+        )
+        plan = await plan_cur.fetchone()
+        if not plan:
+            await conn.commit()
+            return None
+
+        ins_cur = await conn.execute(
+            """
+            INSERT INTO orders (
+                user_id, plan_id, service_name, duration_months,
+                plan_name, price_toman, status,
+                created_at, updated_at, expires_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, 'awaiting_receipt', ?, ?, ?)
+            """,
+            (
+                user_id,
+                plan["id"],
+                clean_name,
+                plan["duration_months"],
+                plan["name"],
+                plan["price_toman"],
+                now,
+                now,
+                expires_at,
+            ),
+        )
+        order_id = ins_cur.lastrowid
+
+        order_cur = await conn.execute(f"{_ORDER_SELECT_SQL} WHERE o.id = ?", (order_id,))
+        row = await order_cur.fetchone()
+        await conn.commit()
+        return dict(row) if row else None
+    except Exception:
+        try:
+            await conn.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        await conn.close()
+
+
+async def get_order(order_id: int) -> Optional[dict]:
+    """دریافت اطلاعات کامل یک سفارش همراه با نام و یوزرنیم کاربر"""
+    conn = await get_connection()
+    try:
+        cur = await conn.execute(f"{_ORDER_SELECT_SQL} WHERE o.id = ?", (order_id,))
+        row = await cur.fetchone()
+        return dict(row) if row else None
+    finally:
+        await conn.close()
+
+
+async def submit_order_receipt(
+    order_id: int,
+    user_id: int,
+    receipt_type: str,
+    receipt_chat_id: Optional[int] = None,
+    receipt_message_id: Optional[int] = None,
+    receipt_text: Optional[str] = None,
+) -> Optional[dict]:
+    """
+    ثبت رسید واریزی و انتقال اتمیک سفارش به وضعیت pending_review.
+    فقط مالک سفارش و قبل از انقضای ۷ روزه مجاز به ثبت رسید است.
+    """
+    clean_type = (receipt_type or "").strip().lower()
+    if clean_type not in ALLOWED_RECEIPT_TYPES:
+        raise ValueError(f"نوع رسید نامعتبر است: {receipt_type}")
+
+    clean_text = (receipt_text or "").strip() or None
+    if clean_type == "text":
+        if not clean_text:
+            raise ValueError("متن رسید واریزی نمی‌تواند خالی باشد.")
+    else:
+        if (
+            isinstance(receipt_chat_id, bool)
+            or not isinstance(receipt_chat_id, int)
+            or receipt_chat_id == 0
+            or isinstance(receipt_message_id, bool)
+            or not isinstance(receipt_message_id, int)
+            or receipt_message_id <= 0
+        ):
+            raise ValueError("شناسه پیام رسید برای عکس یا فایل الزامی است.")
+
+    conn = await get_connection()
+    now = now_tehran_str()
+    try:
+        await conn.execute("BEGIN IMMEDIATE;")
+        cur = await conn.execute(
+            "SELECT id, status, expires_at FROM orders WHERE id = ? AND user_id = ?",
+            (order_id, user_id),
+        )
+        order = await cur.fetchone()
+        if not order or order["status"] != "awaiting_receipt":
+            await conn.commit()
+            return None
+
+        if order["expires_at"] <= now:
+            await conn.execute(
+                "UPDATE orders SET status = 'expired', updated_at = ? WHERE id = ? AND status = 'awaiting_receipt'",
+                (now, order_id),
+            )
+            await conn.commit()
+            return None
+
+        await conn.execute(
+            """
+            UPDATE orders
+            SET status = 'pending_review',
+                receipt_chat_id = ?,
+                receipt_message_id = ?,
+                receipt_type = ?,
+                receipt_text = ?,
+                updated_at = ?
+            WHERE id = ? AND user_id = ? AND status = 'awaiting_receipt'
+            """,
+            (receipt_chat_id, receipt_message_id, clean_type, clean_text, now, order_id, user_id),
+        )
+
+        updated_cur = await conn.execute(f"{_ORDER_SELECT_SQL} WHERE o.id = ?", (order_id,))
+        row = await updated_cur.fetchone()
+        await conn.commit()
+        return dict(row) if row else None
+    except Exception:
+        try:
+            await conn.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        await conn.close()
+
+
+async def cancel_order(order_id: int, user_id: int) -> bool:
+    """لغو سفارش توسط کاربر (فقط تا زمانی که در وضعیت awaiting_receipt باشد)"""
+    conn = await get_connection()
+    try:
+        cur = await conn.execute(
+            """
+            UPDATE orders
+            SET status = 'canceled', updated_at = ?
+            WHERE id = ? AND user_id = ? AND status = 'awaiting_receipt'
+            """,
+            (now_tehran_str(), order_id, user_id),
+        )
+        await conn.commit()
+        return cur.rowcount > 0
+    finally:
+        await conn.close()
+
+
+async def approve_order(order_id: int, admin_id: int) -> Optional[dict]:
+    """
+    قفل و تایید اتمیک سفارش (pending_review -> approved) پیش از ارسال سرویس به کاربر
+    تا امکان ارسال تکراری در کلیک‌های هم‌زمان از بین برود.
+    """
+    conn = await get_connection()
+    try:
+        await conn.execute("BEGIN IMMEDIATE;")
+        cur = await conn.execute(
+            """
+            UPDATE orders
+            SET status = 'approved', handled_by = ?, updated_at = ?
+            WHERE id = ? AND status = 'pending_review'
+            """,
+            (admin_id, now_tehran_str(), order_id),
+        )
+        if cur.rowcount == 0:
+            await conn.commit()
+            return None
+
+        row_cur = await conn.execute(f"{_ORDER_SELECT_SQL} WHERE o.id = ?", (order_id,))
+        row = await row_cur.fetchone()
+        await conn.commit()
+        return dict(row) if row else None
+    except Exception:
+        try:
+            await conn.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        await conn.close()
+
+
+async def revert_order_to_pending(order_id: int, admin_id: int) -> bool:
+    """بازگردانی ایمن سفارش به pending_review در صورت خطای شبکه تلگرام حین تحویل سرویس"""
+    conn = await get_connection()
+    try:
+        cur = await conn.execute(
+            """
+            UPDATE orders
+            SET status = 'pending_review', handled_by = NULL, updated_at = ?
+            WHERE id = ? AND status = 'approved' AND handled_by = ?
+            """,
+            (now_tehran_str(), order_id, admin_id),
+        )
+        await conn.commit()
+        return cur.rowcount > 0
+    finally:
+        await conn.close()
+
+
+async def reject_order(order_id: int, admin_id: int, reason: str) -> Optional[dict]:
+    """رد اتمیک سفارش (pending_review -> rejected) همراه با ذخیره دلیل رد سفارش"""
+    clean_reason = (reason or "").strip()
+    if not clean_reason:
+        raise ValueError("دلیل رد سفارش نمی‌تواند خالی باشد.")
+
+    conn = await get_connection()
+    try:
+        await conn.execute("BEGIN IMMEDIATE;")
+        cur = await conn.execute(
+            """
+            UPDATE orders
+            SET status = 'rejected',
+                rejection_reason = ?,
+                handled_by = ?,
+                updated_at = ?
+            WHERE id = ? AND status = 'pending_review'
+            """,
+            (clean_reason, admin_id, now_tehran_str(), order_id),
+        )
+        if cur.rowcount == 0:
+            await conn.commit()
+            return None
+
+        row_cur = await conn.execute(f"{_ORDER_SELECT_SQL} WHERE o.id = ?", (order_id,))
+        row = await row_cur.fetchone()
+        await conn.commit()
+        return dict(row) if row else None
+    except Exception:
+        try:
+            await conn.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        await conn.close()
+
+
+async def get_pending_orders(offset: int = 0, limit: int = 10) -> tuple[list[dict], int]:
+    """دریافت سفارش‌های منتظر بررسی ادمین (مرتب‌شده از قدیمی‌ترین به جدیدترین - FIFO)"""
+    safe_offset = max(0, int(offset))
+    safe_limit = max(1, int(limit))
+    conn = await get_connection()
+    try:
+        count_cur = await conn.execute(
+            "SELECT COUNT(*) as cnt FROM orders WHERE status = 'pending_review'"
+        )
+        total = (await count_cur.fetchone())["cnt"]
+
+        cur = await conn.execute(
+            f"""
+            {_ORDER_SELECT_SQL}
+            WHERE o.status = 'pending_review'
+            ORDER BY o.created_at ASC, o.id ASC
+            LIMIT ? OFFSET ?
+            """,
+            (safe_limit, safe_offset),
+        )
+        return [dict(r) for r in await cur.fetchall()], total
+    finally:
+        await conn.close()
+
+
+async def expire_stale_orders() -> int:
+    """منقضی کردن سفارش‌های رهاشده در وضعیت awaiting_receipt پس از ۷ روز"""
+    now = now_tehran_str()
+    conn = await get_connection()
+    try:
+        cur = await conn.execute(
+            """
+            UPDATE orders
+            SET status = 'expired', updated_at = ?
+            WHERE status = 'awaiting_receipt' AND expires_at <= ?
+            """,
+            (now, now),
+        )
+        await conn.commit()
+        return cur.rowcount
     finally:
         await conn.close()
 

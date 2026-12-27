@@ -5,17 +5,15 @@ from aiogram import Router, F, Bot
 from aiogram.fsm.context import FSMContext
 from aiogram.types import Message
 
-from config import ADMIN_IDS, SUPPORT_USERNAME, REFERRAL_TARGET
-from database.repositories import get_user
+from config import ADMIN_IDS
 from bot.states import UserSupportStates
 from bot.keyboards.user_kb import (
     get_main_menu_keyboard,
     get_cancel_keyboard,
-    get_vip_keyboard,
 )
 
 logger = logging.getLogger(__name__)
-router = Router(name="vip_router")
+router = Router(name="support_router")
 
 # محدودیت ارسال تیکت: هر کاربر هر ۳۰ ثانیه حداکثر یک پیام پشتیبانی می‌تواند بفرستد
 _support_cooldown: dict[int, float] = {}
@@ -25,9 +23,9 @@ MAIN_MENU_LABELS = frozenset({
     "🛡 دریافت پروکسی",
     "🚀 دریافت کانفیگ",
     "🌐 آی‌پی کلودفلر",
-    "🎁 کدهای تخفیف",
+    "🔎 DNS یاب",
     "👥 زیرمجموعه‌گیری و کانفیگ ویژه",
-    "💎 حساب کاربری و VIP",
+    "🛒 خرید اشتراک V2Ray از ما",
     "💬 پشتیبانی",
     "⚙️ پنل مدیریت",
 })
@@ -38,55 +36,10 @@ async def _prompt_support_message(target_message: Message, state: FSMContext) ->
     await state.set_state(UserSupportStates.waiting_for_support_message)
     await target_message.answer(
         "💬 <b>ارتباط با پشتیبانی و مدیریت</b>\n\n"
-        "لطفاً پیام، سوال، گزارش خرابی یا درخواست اشتراک VIP خود را در قالب <b>یک پیام</b> (متن، تصویر یا فایل) ارسال کنید.\n"
+        "لطفاً پیام، سوال، گزارش خرابی یا پیگیری سفارش خود را در قالب <b>یک پیام</b> (متن، تصویر یا فایل) ارسال کنید.\n"
         "پیام شما مستقیماً برای مدیریت ارسال خواهد شد.\n\n"
         "<i>برای بازگشت به منوی اصلی، دکمه «❌ انصراف» را بزنید:</i>",
         reply_markup=get_cancel_keyboard(),
-    )
-
-
-@router.message(F.text == "💎 حساب کاربری و VIP")
-async def show_user_account_and_vip(
-    message: Message,
-    state: FSMContext,
-    is_admin: bool = False,
-) -> None:
-    """نمایش وضعیت حساب کاربری، آمار و شرایط اشتراک ویژه (VIP)"""
-    if message.chat.type != "private" or not message.from_user:
-        return
-
-    await state.clear()
-
-    user = message.from_user
-    user_row = await get_user(user.id) or {}
-
-    total_refs = int(user_row.get("total_invites_count", 0))
-    pending_rewards = int(user_row.get("pending_rewards", 0))
-    claimed_emergency = max(0, (total_refs // REFERRAL_TARGET) - pending_rewards)
-
-    role_label = "👑 مدیر ربات (Admin)" if is_admin else "👤 کاربر عادی (رایگان)"
-    safe_name = html.escape(user.full_name or "کاربر")
-
-    text = (
-        "💎 <b>حساب کاربری و اشتراک ویژه (VIP)</b>\n\n"
-        f"• نام کاربری: <b>{safe_name}</b>\n"
-        f"• شناسه عددی (ID): <code>{user.id}</code>\n"
-        f"• سطح دسترسی: <b>{role_label}</b>\n"
-        f"• زیرمجموعه‌های معتبر: <b>{total_refs}</b> نفر\n"
-        f"• کانفیگ‌های اضطراری دریافت‌شده: <b>{claimed_emergency}</b> عدد\n"
-        f"• سهمیه اضطراری محفوظ: <b>{pending_rewards}</b> عدد\n\n"
-        "────────────────────\n"
-        "🌟 <b>مزایای اشتراک اختصاصی VIP:</b>\n"
-        "• دریافت کانفیگ‌های اختصاصی پرسرعت بدون محدودیت حجم و افت سرعت\n"
-        "• پشتیبانی از تمامی اپراتورها (همراه اول، ایرانسل، رایتل و مخابرات)\n"
-        "• اتصال پایدار در زمان اختلالات شدید شبکه\n\n"
-        "👇 برای تهیه اشتراک VIP یا ارتباط مستقیم با مدیریت، روی دکمه زیر کلیک کنید:"
-    )
-
-    await message.answer(
-        text,
-        reply_markup=get_vip_keyboard(SUPPORT_USERNAME),
-        disable_web_page_preview=True,
     )
 
 
@@ -146,9 +99,12 @@ async def receive_and_forward_support_message(
     for admin_id in ADMIN_IDS:
         try:
             if message.text:
-                # ادغام مشخصات فرستنده و متن کاربر در یک پیام واحد
                 combined = f"{admin_header}\n{html.escape(message.text)}"
-                await bot.send_message(chat_id=admin_id, text=combined, disable_web_page_preview=True)
+                if len(combined) <= 4096:
+                    await bot.send_message(chat_id=admin_id, text=combined, disable_web_page_preview=True)
+                else:
+                    await bot.send_message(chat_id=admin_id, text=admin_header)
+                    await message.copy_to(chat_id=admin_id)
             else:
                 await bot.send_message(chat_id=admin_id, text=admin_header)
                 await message.copy_to(chat_id=admin_id)

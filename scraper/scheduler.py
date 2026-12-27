@@ -6,6 +6,7 @@ from apscheduler.triggers.interval import IntervalTrigger
 
 from config import (
     CONFIG_EXPIRY_DAYS,
+    ORDER_EXPIRY_DAYS,
     PING_INTERVAL_MINUTES,
     CLOUDFLARE_INTERVAL_HOURS,
     DNS_INTERVAL_HOURS,
@@ -184,14 +185,16 @@ async def _recheck_table_items(table_name: str, label_fa: str) -> None:
 
 
 async def cleanup_expired_records() -> None:
-    """حذف خودکار کانفیگ‌های قدیمی‌تر از ۵ روز به وقت تهران"""
+    """حذف خودکار کانفیگ‌های قدیمی‌تر از ۵ روز و منقضی‌سازی سفارش‌های رهاشده بیش از ۷ روز به وقت تهران"""
     try:
-        deleted_stats = await cleanup_expired_data()
-        total_removed = sum(deleted_stats.values())
-        if total_removed > 0:
+        stats = await cleanup_expired_data()
+        configs_deleted = max(0, int(stats.get("configs_deleted") or 0))
+        orders_expired = max(0, int(stats.get("orders_expired") or 0))
+        if configs_deleted > 0 or orders_expired > 0:
             logger.info(
-                f"پاکسازی انقضا انجام شد (کانفیگ > {CONFIG_EXPIRY_DAYS} روز): "
-                f"{deleted_stats}"
+                f"پاکسازی انقضا انجام شد | "
+                f"کانفیگ حذف‌شده (> {CONFIG_EXPIRY_DAYS} روز): {configs_deleted} | "
+                f"سفارش رهاشده منقضی‌شده (> {ORDER_EXPIRY_DAYS} روز): {orders_expired}"
             )
     except Exception as e:
         logger.error(f"خطا در پاکسازی رکوردهای منقضی‌شده: {e}", exc_info=True)
@@ -277,12 +280,17 @@ def setup_scheduler() -> AsyncIOScheduler:
         replace_existing=True,
     )
 
-    # ۴. بررسی انقضای ۵ روزه کانفیگ‌ها هر ۱ ساعت
+    # ۴. بررسی انقضای ۵ روزه کانفیگ‌ها و ۷ روزه سفارش‌های رهاشده هر ۱ ساعت
+    first_cleanup_run = now_tehran() + timedelta(minutes=2)
     scheduler.add_job(
         cleanup_expired_records,
-        trigger=IntervalTrigger(hours=1, timezone=TEHRAN_TZ),
+        trigger=IntervalTrigger(
+            hours=1,
+            start_date=first_cleanup_run,
+            timezone=TEHRAN_TZ,
+        ),
         id="cleanup_expired_job",
-        name="پاکسازی کانفیگ‌های منقضی‌شده",
+        name="پاکسازی کانفیگ‌ها و سفارش‌های منقضی‌شده",
         replace_existing=True,
     )
 

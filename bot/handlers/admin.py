@@ -1,6 +1,9 @@
 import asyncio
 import html
 import logging
+import re
+from typing import Optional
+
 from aiogram import Router, F, Bot
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
 from aiogram.filters import Command
@@ -65,38 +68,80 @@ MAIN_MENU_LABELS = frozenset({
     "🌐 آی‌پی کلودفلر",
     "🔎 DNS یاب",
     "👥 زیرمجموعه‌گیری و کانفیگ ویژه",
-    "💎 حساب کاربری و VIP",
+    "🛒 خرید اشتراک V2Ray از ما",
     "💬 پشتیبانی",
     "⚙️ پنل مدیریت",
 })
+
+_CHANNEL_ID_REGEX = re.compile(r"^-?\d+\Z")
+_CHANNEL_USERNAME_REGEX = re.compile(r"^@[A-Za-z0-9_]{3,64}\Z")
+
+
+def _is_valid_int(val: object, positive: bool = False) -> bool:
+    if isinstance(val, bool) or not isinstance(val, int):
+        return False
+    return val > 0 if positive else val != 0
+
+
+def _parse_positive_int(raw_val: str) -> Optional[int]:
+    if not raw_val or not raw_val.isascii() or not raw_val.isdigit():
+        return None
+    val = int(raw_val)
+    return val if val > 0 else None
+
+
+def _parse_non_negative_int(raw_val: str) -> Optional[int]:
+    if not raw_val or not raw_val.isascii() or not raw_val.isdigit():
+        return None
+    return int(raw_val)
+
+
+def _is_private_callback(callback: CallbackQuery) -> bool:
+    if callback.message is None:
+        return True
+    chat = getattr(callback.message, "chat", None)
+    return chat is None or chat.type == "private"
 
 
 def _normalize_channel_identifier(raw_input: str) -> str | None:
     """
     تبدیل لینک یا یوزرنیم/آیدی کانال به فرمت استاندارد (@username یا -100...).
-    در صورت ارسال لینک دعوت خصوصی (+...) مقدار None برمی‌گرداند تا ادمین راهنمایی شود.
+    - در صورت ارسال لینک دعوت خصوصی (+... یا joinchat) مقدار None برمی‌گرداند.
+    - در صورت نامعتبر بودن فرمت، رشته خالی "" برمی‌گرداند.
     """
     text = (raw_input or "").strip()
-    for prefix in ("https://t.me/", "http://t.me/", "t.me/"):
+    for prefix in (
+        "https://t.me/",
+        "http://t.me/",
+        "t.me/",
+        "https://telegram.me/",
+        "http://telegram.me/",
+        "telegram.me/",
+    ):
         if text.lower().startswith(prefix):
-            text = text[len(prefix) :].split("/")[0].split("?")[0]
+            text = text[len(prefix) :].split("/", 1)[0].split("?", 1)[0].strip()
             break
 
+    if not text:
+        return ""
     if text.startswith("+") or text.lower().startswith("joinchat"):
         return None
 
-    if text.lstrip("-").isdigit():
+    if _CHANNEL_ID_REGEX.fullmatch(text):
         return text
     if not text.startswith("@"):
-        return f"@{text}"
+        text = f"@{text}"
+    if not _CHANNEL_USERNAME_REGEX.fullmatch(text):
+        return ""
     return text
 
 
 def _build_admin_home_text() -> str:
     return (
         "⚙️ <b>پنل مدیریت ربات فرا نت (FaraNet)</b>\n\n"
-        "از طریق دکمه‌های زیر می‌توانید آمار لحظه‌ای کاربران، کانال‌های منبع اسکرپر، "
-        "قفل عضویت اسپانسر، مخزن کانفیگ‌های اضطراری و ارسال پیام همگانی را مدیریت کنید:"
+        "از طریق دکمه‌های زیر می‌توانید آمار لحظه‌ای کاربران و فروش، سفارش‌های در انتظار بررسی، "
+        "تعرفه‌ها و شماره کارت‌ها، کانال‌های منبع اسکرپر، قفل عضویت اسپانسر، مخزن کانفیگ‌های اضطراری "
+        "و ارسال پیام همگانی را مدیریت کنید:"
     )
 
 
@@ -110,6 +155,49 @@ async def _abort_if_menu_button(message: Message, state: FSMContext) -> bool:
         )
         return True
     return False
+
+
+async def _send_safe_message(
+    callback: CallbackQuery,
+    bot: Bot,
+    text: str,
+    reply_markup=None,
+) -> None:
+    if isinstance(callback.message, Message):
+        await callback.message.answer(
+            text,
+            reply_markup=reply_markup,
+            disable_web_page_preview=True,
+        )
+    elif callback.from_user:
+        await bot.send_message(
+            chat_id=callback.from_user.id,
+            text=text,
+            reply_markup=reply_markup,
+            disable_web_page_preview=True,
+        )
+
+
+async def _edit_or_send(
+    callback: CallbackQuery,
+    bot: Bot,
+    text: str,
+    reply_markup=None,
+) -> None:
+    if isinstance(callback.message, Message):
+        try:
+            await callback.message.edit_text(
+                text,
+                reply_markup=reply_markup,
+                disable_web_page_preview=True,
+            )
+            return
+        except TelegramBadRequest as e:
+            if "message is not modified" in str(e).lower():
+                return
+            logger.debug(f"عدم امکان ویرایش پیام در پنل مدیریت: {e}")
+
+    await _send_safe_message(callback=callback, bot=bot, text=text, reply_markup=reply_markup)
 
 
 # ==============================================================================
@@ -127,49 +215,62 @@ async def open_admin_panel(message: Message, state: FSMContext) -> None:
 
 
 @router.callback_query(F.data == "admin:back")
-async def back_to_admin_panel(callback: CallbackQuery, state: FSMContext) -> None:
+async def back_to_admin_panel(callback: CallbackQuery, state: FSMContext, bot: Bot) -> None:
+    if not _is_private_callback(callback):
+        return
     await state.clear()
-    if callback.message:
-        try:
-            await callback.message.edit_text(
-                _build_admin_home_text(),
-                reply_markup=get_admin_panel_keyboard(),
-            )
-        except TelegramBadRequest:
-            await callback.message.answer(
-                _build_admin_home_text(),
-                reply_markup=get_admin_panel_keyboard(),
-            )
+    await _edit_or_send(
+        callback=callback,
+        bot=bot,
+        text=_build_admin_home_text(),
+        reply_markup=get_admin_panel_keyboard(),
+    )
     await callback.answer()
 
 
 # ==============================================================================
-# ۲. آمار ربات و گزارش دعوت‌کنندگان برتر
+# ۲. آمار ربات، سفارش‌ها و گزارش دعوت‌کنندگان برتر
 # ==============================================================================
 
 @router.callback_query(F.data == "admin:stats")
-async def show_admin_stats(callback: CallbackQuery) -> None:
+async def show_admin_stats(callback: CallbackQuery, bot: Bot) -> None:
+    if not _is_private_callback(callback):
+        return
+
     stats = await get_admin_stats()
     sources_list = await get_source_channels()
     sponsors_list = await get_sponsor_channels()
 
-    users_total = stats.get("users_total", 0)
-    proxies_active = stats.get("proxies_active", 0)
-    proxies_total = stats.get("proxies_total", 0)
-    configs_active = stats.get("configs_active", 0)
-    configs_total = stats.get("configs_total", 0)
-    dns_total = stats.get("dns_total", 0)
+    users_total = int(stats.get("users_total") or 0)
+    proxies_active = int(stats.get("proxies_active") or 0)
+    proxies_total = int(stats.get("proxies_total") or 0)
+    configs_active = int(stats.get("configs_active") or 0)
+    configs_total = int(stats.get("configs_total") or 0)
+    dns_total = int(stats.get("dns_total") or 0)
 
-    emergency_avail = stats.get("emergency_avail", 0)
-    emergency_used = stats.get("emergency_used", 0)
-    pending_rewards_total = stats.get("pending_rewards_total", 0)
-    top_referrers: list[dict] = stats.get("top_referrers", [])
+    emergency_avail = int(stats.get("emergency_avail") or 0)
+    emergency_used = int(stats.get("emergency_used") or 0)
+    pending_rewards_total = int(stats.get("pending_rewards_total") or 0)
+
+    orders_pending = int(stats.get("orders_pending") or 0)
+    orders_approved = int(stats.get("orders_approved") or 0)
+    orders_rejected = int(stats.get("orders_rejected") or 0)
+    orders_revenue_toman = int(stats.get("orders_revenue_toman") or 0)
+    plans_active = int(stats.get("plans_active") or 0)
+
+    top_referrers: list[dict] = stats.get("top_referrers") or []
 
     lines = [
         "📊 <b>آمار لحظه‌ای ربات و مخازن داده</b>\n",
         "👥 <b>آمار کاربران و زیرمجموعه‌گیری:</b>",
         f"• کل کاربران ثبت‌شده: <b>{users_total}</b> نفر",
         f"• سهمیه‌های محفوظ در انتظار شارژ: <b>{pending_rewards_total}</b> عدد\n",
+        "🛒 <b>وضعیت فروشگاه و سفارش‌های V2Ray:</b>",
+        f"• سفارش‌های منتظر بررسی: <b>{orders_pending}</b> سفارش",
+        f"• سفارش‌های تایید و تحویل‌شده: <b>{orders_approved}</b> سفارش",
+        f"• سفارش‌های ردشده: <b>{orders_rejected}</b> سفارش",
+        f"• مجموع فروش تاییدشده: <b>{orders_revenue_toman:,}</b> تومان",
+        f"• تعرفه‌های فعال: <b>{plans_active}</b> پلن\n",
         "📦 <b>وضعیت مخازن محتوا:</b>",
         f"• پروکسی‌ها (فعال / کل): <b>{proxies_active}</b> / <b>{proxies_total}</b> عدد",
         f"• کانفیگ‌های V2Ray (فعال / کل): <b>{configs_active}</b> / <b>{configs_total}</b> عدد",
@@ -185,18 +286,18 @@ async def show_admin_stats(callback: CallbackQuery) -> None:
         for idx, inv in enumerate(top_referrers[:10], start=1):
             name = html.escape(inv.get("full_name") or "کاربر")
             uid = inv.get("user_id")
-            verified_invites = inv.get("verified_invites", 0)
-            total_starts = inv.get("total_link_starts", 0)
+            verified_invites = int(inv.get("verified_invites") or 0)
+            total_starts = int(inv.get("total_link_starts") or 0)
             lines.append(
                 f"{idx}. {name} (<code>{uid}</code>) — تاییدشده: <b>{verified_invites}</b> | کل ورود: <b>{total_starts}</b>"
             )
 
-    text = "\n".join(lines)
-    if callback.message:
-        try:
-            await callback.message.edit_text(text, reply_markup=get_back_to_admin_keyboard())
-        except TelegramBadRequest:
-            pass
+    await _edit_or_send(
+        callback=callback,
+        bot=bot,
+        text="\n".join(lines),
+        reply_markup=get_back_to_admin_keyboard(),
+    )
     await callback.answer()
 
 
@@ -205,10 +306,15 @@ async def show_admin_stats(callback: CallbackQuery) -> None:
 # ==============================================================================
 
 @router.callback_query(F.data.startswith("admin:sources:"))
-async def list_source_channels(callback: CallbackQuery, state: FSMContext) -> None:
+async def list_source_channels(callback: CallbackQuery, state: FSMContext, bot: Bot) -> None:
+    if not _is_private_callback(callback):
+        return
     await state.clear()
-    raw_page = callback.data.split(":")[2] if callback.data else "0"
-    page = int(raw_page) if raw_page.isdigit() else 0
+    parts = (callback.data or "").split(":")
+    raw_page = parts[2] if len(parts) >= 3 else "0"
+    page = _parse_non_negative_int(raw_page)
+    if page is None:
+        page = 0
 
     channels = await get_source_channels()
     text = (
@@ -217,47 +323,62 @@ async def list_source_channels(callback: CallbackQuery, state: FSMContext) -> No
         "• اسکرپر به صورت خودکار پیام‌های این کانال‌ها را بررسی و استخراج می‌کند.\n"
         "• برای حذف هر کانال، روی نام آن کلیک کنید:"
     )
-    if callback.message:
-        try:
-            await callback.message.edit_text(
-                text,
-                reply_markup=get_source_channels_keyboard(channels=channels, page=page),
-            )
-        except TelegramBadRequest:
-            pass
+    await _edit_or_send(
+        callback=callback,
+        bot=bot,
+        text=text,
+        reply_markup=get_source_channels_keyboard(channels=channels, page=page),
+    )
     await callback.answer()
 
 
 @router.callback_query(F.data == "admin:add_src")
-async def start_add_source_channel(callback: CallbackQuery, state: FSMContext) -> None:
+async def start_add_source_channel(callback: CallbackQuery, state: FSMContext, bot: Bot) -> None:
+    if not _is_private_callback(callback):
+        return
+    await state.clear()
     await state.set_state(AdminStates.waiting_for_source_type)
-    if callback.message:
-        await callback.message.edit_text(
+    await _edit_or_send(
+        callback=callback,
+        bot=bot,
+        text=(
             "📡 <b>افزودن کانال منبع جدید</b>\n\n"
-            "لطفاً ابتدا نوع محتوایی که اسکرپر باید از این کانال استخراج کند را انتخاب کنید:",
-            reply_markup=get_source_type_select_keyboard(),
-        )
+            "لطفاً ابتدا نوع محتوایی که اسکرپر باید از این کانال استخراج کند را انتخاب کنید:"
+        ),
+        reply_markup=get_source_type_select_keyboard(),
+    )
     await callback.answer()
 
 
 @router.callback_query(F.data.startswith("admin:src_type:"))
-async def select_source_channel_type(callback: CallbackQuery, state: FSMContext) -> None:
-    src_type = callback.data.split(":")[2] if callback.data else ""
+async def select_source_channel_type(callback: CallbackQuery, state: FSMContext, bot: Bot) -> None:
+    if not _is_private_callback(callback):
+        return
+    parts = (callback.data or "").split(":")
+    src_type = parts[2] if len(parts) >= 3 else ""
     if src_type not in SOURCE_TYPE_NAMES:
         await callback.answer("نوع کانال نامعتبر است.", show_alert=True)
         return
 
+    await state.clear()
     await state.update_data(source_type=src_type)
     await state.set_state(AdminStates.waiting_for_source_identifier)
+    await callback.answer()
 
-    if callback.message:
-        await callback.message.answer(
-            f"📡 <b>نوع انتخاب‌شده:</b> {SOURCE_TYPE_NAMES[src_type]}\n\n"
-            "اکنون <b>یوزرنیم</b> (مثل <code>@channel_name</code>)، <b>لینک عمومی</b> یا <b>آیدی عددی کانال</b> (مثل <code>-1001234567890</code>) را ارسال کنید:\n\n"
-            "<i>برای لغو عملیات، دکمه «❌ انصراف» را بزنید:</i>",
+    try:
+        await _send_safe_message(
+            callback=callback,
+            bot=bot,
+            text=(
+                f"📡 <b>نوع انتخاب‌شده:</b> {SOURCE_TYPE_NAMES[src_type]}\n\n"
+                "اکنون <b>یوزرنیم</b> (مثل <code>@channel_name</code>)، <b>لینک عمومی</b> یا <b>آیدی عددی کانال</b> (مثل <code>-1001234567890</code>) را ارسال کنید:\n\n"
+                "<i>برای لغو عملیات، دکمه «❌ انصراف» را بزنید:</i>"
+            ),
             reply_markup=get_cancel_keyboard(),
         )
-    await callback.answer()
+    except Exception:
+        await state.clear()
+        raise
 
 
 @router.message(AdminStates.waiting_for_source_identifier)
@@ -277,14 +398,21 @@ async def save_new_source_channel(message: Message, state: FSMContext) -> None:
         )
         return
 
-    if len(identifier) < 3 or " " in identifier:
+    if not identifier:
         await message.answer(
             "❌ شناسه کانال نامعتبر است. لطفاً یوزرنیم معتبر (مثل <code>@myproxy</code>) یا آیدی عددی بفرستید:"
         )
         return
 
     data = await state.get_data()
-    src_type = data.get("source_type", "proxy")
+    src_type = data.get("source_type")
+    if src_type not in SOURCE_TYPE_NAMES:
+        await state.clear()
+        await message.answer(
+            "⚠️ نوع کانال منبع یافت نشد؛ لطفاً دوباره از پنل مدیریت اقدام کنید.",
+            reply_markup=get_main_menu_keyboard(is_admin=True),
+        )
+        return
 
     added = await add_source_channel(
         identifier=identifier,
@@ -295,7 +423,7 @@ async def save_new_source_channel(message: Message, state: FSMContext) -> None:
     if added:
         await message.answer(
             f"✅ کانال <code>{html.escape(identifier)}</code> با موفقیت به عنوان منبع "
-            f"<b>{SOURCE_TYPE_NAMES.get(src_type, src_type)}</b> ثبت شد.\n"
+            f"<b>{SOURCE_TYPE_NAMES[src_type]}</b> ثبت شد.\n"
             "<i>اسکرپر از چرخه بعدی آن را رصد خواهد کرد.</i>",
             reply_markup=get_main_menu_keyboard(is_admin=True),
         )
@@ -313,39 +441,53 @@ async def save_new_source_channel(message: Message, state: FSMContext) -> None:
 
 
 @router.callback_query(F.data.startswith("admin:confirm_del_src:"))
-async def confirm_delete_source_channel(callback: CallbackQuery) -> None:
-    raw_id = callback.data.split(":")[2] if callback.data else ""
-    if not raw_id.isdigit():
+async def confirm_delete_source_channel(callback: CallbackQuery, bot: Bot) -> None:
+    if not _is_private_callback(callback):
+        return
+    parts = (callback.data or "").split(":")
+    src_id = _parse_positive_int(parts[2]) if len(parts) >= 3 else None
+    if src_id is None:
         await callback.answer("شناسه نامعتبر است.", show_alert=True)
         return
 
-    src_id = int(raw_id)
-    if callback.message:
-        await callback.message.edit_text(
+    await _edit_or_send(
+        callback=callback,
+        bot=bot,
+        text=(
             "⚠️ <b>تایید حذف کانال منبع</b>\n\n"
-            "آیا از حذف این کانال از لیست اسکرپر اطمینان دارید؟",
-            reply_markup=get_confirm_delete_keyboard(
-                confirm_callback=f"admin:del_src:{src_id}",
-                cancel_callback="admin:sources:0",
-            ),
-        )
+            "آیا از حذف این کانال از لیست اسکرپر اطمینان دارید؟"
+        ),
+        reply_markup=get_confirm_delete_keyboard(
+            confirm_callback=f"admin:del_src:{src_id}",
+            cancel_callback="admin:sources:0",
+        ),
+    )
     await callback.answer()
 
 
 @router.callback_query(F.data.startswith("admin:del_src:"))
-async def execute_delete_source_channel(callback: CallbackQuery) -> None:
-    raw_id = callback.data.split(":")[2] if callback.data else ""
-    if raw_id.isdigit():
-        await remove_source_channel(int(raw_id))
+async def execute_delete_source_channel(callback: CallbackQuery, bot: Bot) -> None:
+    if not _is_private_callback(callback):
+        return
+    parts = (callback.data or "").split(":")
+    src_id = _parse_positive_int(parts[2]) if len(parts) >= 3 else None
+    if src_id is None:
+        await callback.answer("شناسه نامعتبر است.", show_alert=True)
+        return
 
+    await remove_source_channel(src_id)
     await callback.answer("✅ کانال منبع حذف شد.", show_alert=False)
+
     channels = await get_source_channels()
-    if callback.message:
-        await callback.message.edit_text(
+    await _edit_or_send(
+        callback=callback,
+        bot=bot,
+        text=(
             "📡 <b>مدیریت کانال‌های منبع اسکرپر</b>\n\n"
-            f"📊 تعداد کل کانال‌های منبع ثبت‌شده: <b>{len(channels)}</b> کانال",
-            reply_markup=get_source_channels_keyboard(channels=channels, page=0),
-        )
+            f"📊 تعداد کل کانال‌های منبع ثبت‌شده: <b>{len(channels)}</b> کانال"
+        ),
+        reply_markup=get_source_channels_keyboard(channels=channels, page=0),
+    )
 
 
 # ==============================================================================
@@ -353,10 +495,15 @@ async def execute_delete_source_channel(callback: CallbackQuery) -> None:
 # ==============================================================================
 
 @router.callback_query(F.data.startswith("admin:sponsors:"))
-async def list_sponsor_channels(callback: CallbackQuery, state: FSMContext) -> None:
+async def list_sponsor_channels(callback: CallbackQuery, state: FSMContext, bot: Bot) -> None:
+    if not _is_private_callback(callback):
+        return
     await state.clear()
-    raw_page = callback.data.split(":")[2] if callback.data else "0"
-    page = int(raw_page) if raw_page.isdigit() else 0
+    parts = (callback.data or "").split(":")
+    raw_page = parts[2] if len(parts) >= 3 else "0"
+    page = _parse_non_negative_int(raw_page)
+    if page is None:
+        page = 0
 
     sponsors = await get_sponsor_channels()
     text = (
@@ -365,29 +512,37 @@ async def list_sponsor_channels(callback: CallbackQuery, state: FSMContext) -> N
         "⚠️ <i>توجه: ربات حتماً باید در کانال اسپانسر ادمین باشد تا بتواند عضویت کاربران را بررسی کند.</i>\n"
         "• برای حذف هر اسپانسر، روی نام آن کلیک کنید:"
     )
-    if callback.message:
-        try:
-            await callback.message.edit_text(
-                text,
-                reply_markup=get_sponsor_channels_keyboard(sponsors=sponsors, page=page),
-            )
-        except TelegramBadRequest:
-            pass
+    await _edit_or_send(
+        callback=callback,
+        bot=bot,
+        text=text,
+        reply_markup=get_sponsor_channels_keyboard(sponsors=sponsors, page=page),
+    )
     await callback.answer()
 
 
 @router.callback_query(F.data == "admin:add_sp")
-async def start_add_sponsor_channel(callback: CallbackQuery, state: FSMContext) -> None:
+async def start_add_sponsor_channel(callback: CallbackQuery, state: FSMContext, bot: Bot) -> None:
+    if not _is_private_callback(callback):
+        return
+    await state.clear()
     await state.set_state(AdminStates.waiting_for_sponsor_chat_id)
-    if callback.message:
-        await callback.message.answer(
-            "🔒 <b>افزودن کانال اسپانسر جدید</b>\n\n"
-            "۱. ابتدا ربات را در کانال مورد نظر <b>ادمین</b> کنید.\n"
-            "۲. سپس <b>یوزرنیم کانال</b> (مثل <code>@mychannel</code>) یا <b>آیدی عددی کانال</b> (مثل <code>-1001234567890</code>) را ارسال کنید:\n\n"
-            "<i>برای لغو عملیات، دکمه «❌ انصراف» را بزنید:</i>",
+    await callback.answer()
+    try:
+        await _send_safe_message(
+            callback=callback,
+            bot=bot,
+            text=(
+                "🔒 <b>افزودن کانال اسپانسر جدید</b>\n\n"
+                "۱. ابتدا ربات را در کانال مورد نظر <b>ادمین</b> کنید.\n"
+                "۲. سپس <b>یوزرنیم کانال</b> (مثل <code>@mychannel</code>) یا <b>آیدی عددی کانال</b> (مثل <code>-1001234567890</code>) را ارسال کنید:\n\n"
+                "<i>برای لغو عملیات، دکمه «❌ انصراف» را بزنید:</i>"
+            ),
             reply_markup=get_cancel_keyboard(),
         )
-    await callback.answer()
+    except Exception:
+        await state.clear()
+        raise
 
 
 @router.message(AdminStates.waiting_for_sponsor_chat_id)
@@ -407,7 +562,13 @@ async def process_sponsor_chat_id(message: Message, state: FSMContext, bot: Bot)
         )
         return
 
-    chat_lookup: int | str = int(raw_target) if raw_target.lstrip("-").isdigit() else raw_target
+    if not raw_target:
+        await message.answer(
+            "❌ شناسه کانال نامعتبر است. لطفاً یوزرنیم معتبر (مثل <code>@mychannel</code>) یا آیدی عددی بفرستید:"
+        )
+        return
+
+    chat_lookup: int | str = int(raw_target) if _CHANNEL_ID_REGEX.fullmatch(raw_target) else raw_target
 
     try:
         chat = await bot.get_chat(chat_lookup)
@@ -445,6 +606,7 @@ async def process_sponsor_chat_id(message: Message, state: FSMContext, bot: Bot)
             f"✅ کانال اسپانسر <b>{html.escape(chat_title)}</b> با موفقیت ثبت شد!\n"
             f"🔗 لینک: {invite_link}",
             reply_markup=get_main_menu_keyboard(is_admin=True),
+            disable_web_page_preview=True,
         )
         sponsors = await get_sponsor_channels()
         await message.answer(
@@ -472,13 +634,21 @@ async def process_sponsor_private_invite_link(message: Message, state: FSMContex
         return
 
     link = message.text.strip()
-    if not link.startswith(("https://t.me/", "http://t.me/", "tg://")):
-        await message.answer("❌ لینک دعوت نامعتبر است. لینک باید با <code>https://t.me/</code> شروع شود:")
+    if not link.startswith(("https://t.me/", "http://t.me/", "tg://")) or " " in link:
+        await message.answer("❌ لینک دعوت نامعتبر است. لینک باید بدون فاصله و با <code>https://t.me/</code> شروع شود:")
         return
 
     data = await state.get_data()
-    chat_id_str = data.get("sponsor_chat_id", "")
-    chat_title = data.get("sponsor_title", "کانال اسپانسر")
+    chat_id_str = str(data.get("sponsor_chat_id") or "").strip()
+    chat_title = str(data.get("sponsor_title") or "کانال اسپانسر").strip()
+
+    if not chat_id_str:
+        await state.clear()
+        await message.answer(
+            "⚠️ اطلاعات کانال اسپانسر یافت نشد؛ لطفاً دوباره از پنل مدیریت اقدام کنید.",
+            reply_markup=get_main_menu_keyboard(is_admin=True),
+        )
+        return
 
     await add_sponsor_channel(
         chat_id=chat_id_str,
@@ -500,40 +670,54 @@ async def process_sponsor_private_invite_link(message: Message, state: FSMContex
 
 
 @router.callback_query(F.data.startswith("admin:confirm_del_sp:"))
-async def confirm_delete_sponsor_channel(callback: CallbackQuery) -> None:
-    raw_id = callback.data.split(":")[2] if callback.data else ""
-    if not raw_id.isdigit():
+async def confirm_delete_sponsor_channel(callback: CallbackQuery, bot: Bot) -> None:
+    if not _is_private_callback(callback):
+        return
+    parts = (callback.data or "").split(":")
+    sp_id = _parse_positive_int(parts[2]) if len(parts) >= 3 else None
+    if sp_id is None:
         await callback.answer("شناسه نامعتبر است.", show_alert=True)
         return
 
-    sp_id = int(raw_id)
-    if callback.message:
-        await callback.message.edit_text(
+    await _edit_or_send(
+        callback=callback,
+        bot=bot,
+        text=(
             "⚠️ <b>تایید حذف کانال اسپانسر</b>\n\n"
-            "آیا از حذف این کانال از قفل عضویت اجباری اطمینان دارید؟",
-            reply_markup=get_confirm_delete_keyboard(
-                confirm_callback=f"admin:del_sp:{sp_id}",
-                cancel_callback="admin:sponsors:0",
-            ),
-        )
+            "آیا از حذف این کانال از قفل عضویت اجباری اطمینان دارید؟"
+        ),
+        reply_markup=get_confirm_delete_keyboard(
+            confirm_callback=f"admin:del_sp:{sp_id}",
+            cancel_callback="admin:sponsors:0",
+        ),
+    )
     await callback.answer()
 
 
 @router.callback_query(F.data.startswith("admin:del_sp:"))
-async def execute_delete_sponsor_channel(callback: CallbackQuery) -> None:
-    raw_id = callback.data.split(":")[2] if callback.data else ""
-    if raw_id.isdigit():
-        await remove_sponsor_channel(int(raw_id))
-        clear_all_sponsor_cache()
+async def execute_delete_sponsor_channel(callback: CallbackQuery, bot: Bot) -> None:
+    if not _is_private_callback(callback):
+        return
+    parts = (callback.data or "").split(":")
+    sp_id = _parse_positive_int(parts[2]) if len(parts) >= 3 else None
+    if sp_id is None:
+        await callback.answer("شناسه نامعتبر است.", show_alert=True)
+        return
 
+    await remove_sponsor_channel(sp_id)
+    clear_all_sponsor_cache()
     await callback.answer("✅ کانال اسپانسر حذف شد.", show_alert=False)
+
     sponsors = await get_sponsor_channels()
-    if callback.message:
-        await callback.message.edit_text(
+    await _edit_or_send(
+        callback=callback,
+        bot=bot,
+        text=(
             "🔒 <b>مدیریت قفل عضویت اجباری اسپانسر</b>\n\n"
-            f"📊 تعداد کانال‌های اسپانسر فعال: <b>{len(sponsors)}</b> کانال",
-            reply_markup=get_sponsor_channels_keyboard(sponsors=sponsors, page=0),
-        )
+            f"📊 تعداد کانال‌های اسپانسر فعال: <b>{len(sponsors)}</b> کانال"
+        ),
+        reply_markup=get_sponsor_channels_keyboard(sponsors=sponsors, page=0),
+    )
 
 
 # ==============================================================================
@@ -541,17 +725,27 @@ async def execute_delete_sponsor_channel(callback: CallbackQuery) -> None:
 # ==============================================================================
 
 @router.callback_query(F.data == "admin:add_emergency")
-async def start_add_emergency_configs(callback: CallbackQuery, state: FSMContext) -> None:
+async def start_add_emergency_configs(callback: CallbackQuery, state: FSMContext, bot: Bot) -> None:
+    if not _is_private_callback(callback):
+        return
+    await state.clear()
     await state.set_state(AdminStates.waiting_for_emergency_configs)
-    if callback.message:
-        await callback.message.answer(
-            "⚡ <b>شارژ مخزن کانفیگ‌های اضطراری ویژه</b>\n\n"
-            "لطفاً کانفیگ‌های اختصاصی را ارسال کنید (می‌توانید چندین کانفیگ را <b>هر کدام در یک خط</b> بفرستید).\n"
-            "• پروتکل‌های مجاز: <code>vless://</code>, <code>vmess://</code>, <code>trojan://</code>, <code>ss://</code>, <code>hy2://</code>, <code>tuic://</code>\n\n"
-            "<i>برای لغو عملیات، دکمه «❌ انصراف» را بزنید:</i>",
+    await callback.answer()
+    try:
+        await _send_safe_message(
+            callback=callback,
+            bot=bot,
+            text=(
+                "⚡ <b>شارژ مخزن کانفیگ‌های اضطراری ویژه</b>\n\n"
+                "لطفاً کانفیگ‌های اختصاصی را ارسال کنید (می‌توانید چندین کانفیگ را <b>هر کدام در یک خط</b> بفرستید).\n"
+                "• پروتکل‌های مجاز: <code>vless://</code>, <code>vmess://</code>, <code>trojan://</code>, <code>ss://</code>, <code>hy2://</code>, <code>tuic://</code>\n\n"
+                "<i>برای لغو عملیات، دکمه «❌ انصراف» را بزنید:</i>"
+            ),
             reply_markup=get_cancel_keyboard(),
         )
-    await callback.answer()
+    except Exception:
+        await state.clear()
+        raise
 
 
 @router.message(AdminStates.waiting_for_emergency_configs)
@@ -582,6 +776,7 @@ async def save_emergency_configs(message: Message, state: FSMContext, bot: Bot) 
 
     # تحویل خودکار سهمیه‌های محفوظ کاربران در انتظار
     delivered_list = await claim_pending_rewards_for_users()
+    delivered_sent = 0
     for target_uid, cfg_uri in delivered_list:
         try:
             await bot.send_message(
@@ -591,14 +786,24 @@ async def save_emergency_configs(message: Message, state: FSMContext, bot: Bot) 
                     f"<code>{html.escape(cfg_uri.strip())}</code>"
                 ),
             )
-        except Exception:
-            pass
+            delivered_sent += 1
+        except Exception as e:
+            logger.warning(f"عدم امکان ارسال کانفیگ اضطراری محفوظ به کاربر {target_uid}: {e}")
+
+    failed_deliveries = len(delivered_list) - delivered_sent
+    report_lines = [
+        "⚡ <b>نتیجه شارژ مخزن کانفیگ‌های اضطراری:</b>\n",
+        f"✅ تعداد کانفیگ جدید اضافه‌شده: <b>{inserted_count}</b> عدد",
+        f"♻️ تعداد کانفیگ تکراری نادیده‌گرفته‌شده: <b>{duplicate_count}</b> عدد",
+        f"📤 تحویل خودکار موفق به کاربران دارای سهمیه محفوظ: <b>{delivered_sent}</b> نفر",
+    ]
+    if failed_deliveries > 0:
+        report_lines.append(
+            f"⚠️ ناموفق در ارسال اعلان (احتمالاً بلاک ربات): <b>{failed_deliveries}</b> نفر"
+        )
 
     await message.answer(
-        "⚡ <b>نتیجه شارژ مخزن کانفیگ‌های اضطراری:</b>\n\n"
-        f"✅ تعداد کانفیگ جدید اضافه‌شده: <b>{inserted_count}</b> عدد\n"
-        f"♻️ تعداد کانفیگ تکراری نادیده‌گرفته‌شده: <b>{duplicate_count}</b> عدد\n"
-        f"📤 تحویل خودکار به کاربران دارای سهمیه محفوظ: <b>{len(delivered_list)}</b> نفر",
+        "\n".join(report_lines),
         reply_markup=get_main_menu_keyboard(is_admin=True),
     )
 
@@ -608,22 +813,32 @@ async def save_emergency_configs(message: Message, state: FSMContext, bot: Bot) 
 # ==============================================================================
 
 @router.callback_query(F.data == "admin:broadcast")
-async def start_broadcast_prompt(callback: CallbackQuery, state: FSMContext) -> None:
+async def start_broadcast_prompt(callback: CallbackQuery, state: FSMContext, bot: Bot) -> None:
     global _broadcast_in_progress
+    if not _is_private_callback(callback):
+        return
     if _broadcast_in_progress:
         await callback.answer("⏳ یک ارسال همگانی هم‌اکنون در حال اجراست؛ لطفاً تا پایان آن صبر کنید.", show_alert=True)
         return
 
+    await state.clear()
     await state.set_state(AdminStates.waiting_for_broadcast_content)
-    if callback.message:
-        await callback.message.answer(
-            "📨 <b>ارسال پیام همگانی به تمام کاربران</b>\n\n"
-            "لطفاً پیام مورد نظر خود را (متن، تصویر، ویدیو، فایل یا پیام فورواردشده) ارسال کنید.\n"
-            "پس از ارسال، پیش‌نمایش و دکمه تایید نهایی نمایش داده می‌شود.\n\n"
-            "<i>برای لغو، روی «❌ انصراف» بزنید:</i>",
+    await callback.answer()
+    try:
+        await _send_safe_message(
+            callback=callback,
+            bot=bot,
+            text=(
+                "📨 <b>ارسال پیام همگانی به تمام کاربران</b>\n\n"
+                "لطفاً پیام مورد نظر خود را (متن، تصویر، ویدیو، فایل یا پیام فورواردشده) ارسال کنید.\n"
+                "پس از ارسال، پیش‌نمایش و دکمه تایید نهایی نمایش داده می‌شود.\n\n"
+                "<i>برای لغو، روی «❌ انصراف» بزنید:</i>"
+            ),
             reply_markup=get_cancel_keyboard(),
         )
-    await callback.answer()
+    except Exception:
+        await state.clear()
+        raise
 
 
 @router.message(AdminStates.waiting_for_broadcast_content)
@@ -654,7 +869,6 @@ async def _run_broadcast_background(
 ) -> None:
     """اجرای غیرمسدودکننده ارسال همگانی در پس‌زمینه با رعایت نرخ مجاز تلگرام"""
     global _broadcast_in_progress
-    _broadcast_in_progress = True
     try:
         user_ids = await get_all_user_ids()
         success = 0
@@ -705,6 +919,8 @@ async def _run_broadcast_background(
 @router.callback_query(AdminStates.waiting_for_broadcast_confirm, F.data == "admin:broadcast_confirm")
 async def execute_broadcast(callback: CallbackQuery, state: FSMContext, bot: Bot) -> None:
     global _broadcast_in_progress
+    if not _is_private_callback(callback):
+        return
     if _broadcast_in_progress:
         await callback.answer("⏳ ارسال همگانی هم‌اکنون در حال انجام است.", show_alert=True)
         return
@@ -714,24 +930,36 @@ async def execute_broadcast(callback: CallbackQuery, state: FSMContext, bot: Bot
     message_id = data.get("broadcast_message_id")
     await state.clear()
 
-    if not from_chat_id or not message_id or not callback.from_user:
+    if (
+        not _is_valid_int(from_chat_id)
+        or not _is_valid_int(message_id, positive=True)
+        or not callback.from_user
+    ):
         await callback.answer("❌ اطلاعات پیام همگانی منقضی شده است.", show_alert=True)
         return
 
-    await callback.answer("🚀 ارسال همگانی در پس‌زمینه آغاز شد!", show_alert=False)
-    if callback.message:
-        await callback.message.edit_text(
-            "🚀 <b>ارسال پیام همگانی در پس‌زمینه آغاز شد...</b>\n"
-            "پس از اتمام ارسال به تمام کاربران، گزارش نهایی برای شما ارسال خواهد شد."
-        )
-
-    asyncio.create_task(
-        _run_broadcast_background(
+    # قفل هم‌زمان پیش از ایجاد تسک پس‌زمینه برای جلوگیری از دو کلیک سریع
+    _broadcast_in_progress = True
+    try:
+        await callback.answer("🚀 ارسال همگانی در پس‌زمینه آغاز شد!", show_alert=False)
+        await _edit_or_send(
+            callback=callback,
             bot=bot,
-            admin_chat_id=callback.from_user.id,
-            from_chat_id=from_chat_id,
-            message_id=message_id,
+            text=(
+                "🚀 <b>ارسال پیام همگانی در پس‌زمینه آغاز شد...</b>\n"
+                "پس از اتمام ارسال به تمام کاربران، گزارش نهایی برای شما ارسال خواهد شد."
+            ),
         )
-    )
+        asyncio.create_task(
+            _run_broadcast_background(
+                bot=bot,
+                admin_chat_id=callback.from_user.id,
+                from_chat_id=int(from_chat_id),
+                message_id=int(message_id),
+            )
+        )
+    except Exception:
+        _broadcast_in_progress = False
+        raise
 
     

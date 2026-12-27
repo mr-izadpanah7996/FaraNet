@@ -39,7 +39,7 @@ def get_main_menu_keyboard(is_admin: bool = False) -> ReplyKeyboardMarkup:
     )
     builder.row(
         KeyboardButton(text="👥 زیرمجموعه‌گیری و کانفیگ ویژه"),
-        KeyboardButton(text="💎 حساب کاربری و VIP"),
+        KeyboardButton(text="🛒 خرید اشتراک V2Ray از ما"),
     )
     builder.row(
         KeyboardButton(text="💬 پشتیبانی"),
@@ -210,14 +210,65 @@ def get_referral_keyboard(invite_link: str) -> InlineKeyboardMarkup:
     return builder.as_markup()
 
 
-def get_vip_keyboard(support_username: str) -> InlineKeyboardMarkup:
-    """دکمه‌های بخش حساب کاربری، اشتراک VIP و ارتباط مستقیم با پشتیبانی"""
-    safe_support_url = _normalize_telegram_url(support_username)
+def get_subscription_durations_keyboard() -> InlineKeyboardMarkup:
+    """انتخاب مدت‌زمان اشتراک V2Ray (۱، ۲ یا ۳ ماهه)"""
+    builder = InlineKeyboardBuilder()
+    builder.row(
+        InlineKeyboardButton(text="📅 ۱ ماهه", callback_data="sub_dur:1"),
+        InlineKeyboardButton(text="📅 ۲ ماهه", callback_data="sub_dur:2"),
+        InlineKeyboardButton(text="📅 ۳ ماهه", callback_data="sub_dur:3"),
+    )
+    return builder.as_markup()
+
+
+def get_subscription_plans_keyboard(plans: list[dict]) -> InlineKeyboardMarkup:
+    """
+    نمایش پویای تعرفه‌های فعال برای مدت‌زمان انتخاب‌شده در قالب دکمه‌های شیشه‌ای.
+    هر دکمه در یک ردیف مجزا قرار می‌گیرد تا نام و قیمت روی صفحه‌نمایش موبایل کامل دیده شوند.
+    """
+    builder = InlineKeyboardBuilder()
+    for plan in plans:
+        plan_id = plan.get("id")
+        if plan_id is None:
+            continue
+
+        raw_name = " ".join(str(plan.get("name") or "پلن").split())
+        if len(raw_name) > 32:
+            raw_name = raw_name[:31] + "…"
+
+        price_toman = int(plan.get("price_toman") or 0)
+        btn_text = f"📦 {raw_name} — {price_toman:,} تومان"
+
+        builder.row(
+            InlineKeyboardButton(
+                text=btn_text,
+                callback_data=f"sub_plan:{int(plan_id)}",
+            )
+        )
+
+    builder.row(
+        InlineKeyboardButton(
+            text="🔙 بازگشت به انتخاب مدت",
+            callback_data="sub_back:durations",
+        )
+    )
+    return builder.as_markup()
+
+
+def get_order_invoice_keyboard(order_id: int) -> InlineKeyboardMarkup:
+    """دکمه‌های شیشه‌ای زیر فاکتور نهایی سفارش: ارسال رسید واریزی و انصراف"""
+    safe_order_id = int(order_id)
     builder = InlineKeyboardBuilder()
     builder.row(
         InlineKeyboardButton(
-            text="💬 ارتباط مستقیم با پشتیبانی / خرید VIP",
-            url=safe_support_url,
+            text="📤 ارسال رسید واریزی",
+            callback_data=f"sub_receipt:{safe_order_id}",
+        )
+    )
+    builder.row(
+        InlineKeyboardButton(
+            text="❌ انصراف",
+            callback_data=f"sub_cancel:{safe_order_id}",
         )
     )
     return builder.as_markup()
